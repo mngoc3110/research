@@ -1,0 +1,4 @@
+arXiv API Terms of Use Acknowledgment
+Notice URL: https://info.arxiv.org/help/api/index.html
+User must review arXiv API Terms of Use and verify individual paper licenses before redistribution.
+Recorded at: 2026-11-27T18:50:15+07:00

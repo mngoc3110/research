@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var savedTheme = localStorage.getItem("color-scheme");
+        if (savedTheme === "light" || savedTheme === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = savedTheme;
+        }
+      } catch (e) {}
+    </script>
+    <meta name="theme-color" content="#0f766e" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="AI Radar" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./icon.svg" />
+    <title>AI Research Radar</title>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="./icon.svg" alt="" class="brand-icon" width="32" height="32" />
+          <div>
+            <h1 class="brand-title">AI Research Radar</h1>
+            <p id="sync-status" class="brand-sub">Đang khởi tạo...</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <a href="/research" class="topbar-link-btn" title="Mở MINDA Research Portal">
+            ← Research
+          </a>
+          <button
+            type="button"
+            id="open-settings-btn"
+            class="icon-btn"
+            aria-label="Cài đặt giao diện và tài khoản"
+            title="Cài đặt"
+          >
+            ⚙
+          </button>
+        </div>
+      </header>
+
+      <!-- Private Owner Auth Screen -->
+      <section id="auth-gate" class="auth-gate" hidden>
+        <div class="auth-card">
+          <span class="pill-badge">Riêng tư 100%</span>
+          <h2 id="login-heading" class="auth-title">Đăng nhập để truy cập AI Research Radar</h2>
+          <p id="auth-message" class="auth-desc">
+            Ứng dụng riêng tư dành riêng cho tài khoản darber3110@gmail.com (tự đồng bộ nếu bạn đã đăng nhập trên MINDA).
+          </p>
+
+          <form id="minda-login-form" class="login-form" method="post" aria-labelledby="login-heading">
+            <div class="field">
+              <label class="field-label" for="login-email">
+                Email MINDA <span aria-hidden="true">*</span>
+              </label>
+              <span id="login-email-hint" class="field-hint">
+                Nhập email tài khoản chủ sở hữu (darber3110@gmail.com)
+              </span>
+              <input
+                id="login-email"
+                name="email"
+                type="email"
+                class="text-input"
+                autocomplete="username"
+                spellcheck="false"
+                autocorrect="off"
+                autocapitalize="none"
+                enterkeyhint="next"
+                aria-describedby="login-email-hint"
+                aria-invalid="false"
+                data-error="login-email-error"
+                required
+                placeholder="darber3110@gmail.com"
+              />
+              <div id="login-email-error" class="error-msg">
+                <span role="img" aria-label="Lỗi">❌</span> Vui lòng nhập địa chỉ email hợp lệ.
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="login-password">
+                Mật khẩu <span aria-hidden="true">*</span>
+              </label>
+              <div class="pw-input-wrap">
+                <input
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  class="text-input pw-input"
+                  autocomplete="current-password"
+                  enterkeyhint="done"
+                  aria-invalid="false"
+                  data-error="login-password-error"
+                  required
+                  placeholder="Nhập mật khẩu MINDA"
+                />
+                <button
+                  type="button"
+                  id="toggle-login-password"
+                  class="pw-toggle-btn"
+                  aria-pressed="false"
+                  aria-label="Hiện mật khẩu"
+                >
+                  Hiện
+                </button>
+              </div>
+              <div id="login-password-error" class="error-msg">
+                <span role="img" aria-label="Lỗi">❌</span> Vui lòng nhập mật khẩu.
+              </div>
+            </div>
+
+            <button type="submit" id="minda-login-btn" class="primary-btn">
+              Đăng nhập MINDA
+            </button>
+            <p id="login-feedback" class="form-feedback" role="status" aria-live="polite"></p>
+          </form>
+
+          <div class="auth-actions">
+            <button type="button" id="google-signin-btn" class="primary-btn" hidden>
+              Đăng nhập bằng Google
+            </button>
+            <button type="button" id="signout-wrong-user-btn" class="secondary-btn" hidden>
+              Đăng xuất tài khoản hiện tại
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Authenticated Mobile App -->
+      <main id="app-main" class="tabs-shell" hidden>
+        <nav class="tablist-wrap" aria-label="Phân khu ứng dụng">
+          <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Chọn bảng tin hoặc hội đồng nghiên cứu">
+            <button type="button" class="tab-btn" role="tab" id="tab-radar" aria-selected="true" focusgroupstart>
+              Radar Tin &amp; Repo
+            </button>
+            <button type="button" class="tab-btn" role="tab" id="tab-research" aria-selected="false">
+              Hội đồng Research
+            </button>
+            <button type="button" class="tab-btn" role="tab" id="tab-ask" aria-selected="false">
+              Đặt Research
+            </button>
+          </div>
+        </nav>
+
+        <div class="panels-grid">
+          <!-- Panel 1: Daily Tech & Repo Radar -->
+          <div class="tab-panel" role="tabpanel" aria-labelledby="tab-radar" tabindex="0">
+            <div class="panel-inner">
+              <search class="controls-bar">
+                <label class="visually-hidden" for="radar-search">Tìm kiếm tin tức hoặc repo</label>
+                <input
+                  id="radar-search"
+                  name="q"
+                  type="search"
+                  class="search-input"
+                  placeholder="Tìm kiếm VLM, repo, arXiv, agent..."
+                  autocomplete="off"
+                  spellcheck="false"
+                  autocapitalize="none"
+                  enterkeyhint="search"
+                />
+                <div class="filter-row" role="group" aria-label="Lọc nhanh theo loại">
+                  <button type="button" class="chip-btn is-active" data-filter="all">Tất cả</button>
+                  <button type="button" class="chip-btn" data-filter="news">Tin AI</button>
+                  <button type="button" class="chip-btn" data-filter="repo">Repo Hot</button>
+                  <button type="button" class="chip-btn" data-filter="paper">Paper</button>
+                  <button type="button" class="chip-btn" data-filter="saved">Đã lưu</button>
+                </div>
+              </search>
+              <div class="panel-action-row">
+                <span id="radar-job-status" class="section-sub">Tự quét HN, HF, GitHub &amp; arXiv mỗi 3 giờ</span>
+                <button type="button" id="run-radar-btn" class="secondary-btn compact-btn">
+                  Quét Radar ngay
+                </button>
+              </div>
+              <div id="radar-list" class="card-list" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <!-- Panel 2: Autonomous Research Panel Reports -->
+          <div class="tab-panel" role="tabpanel" aria-labelledby="tab-research" hidden="until-found">
+            <div class="panel-inner">
+              <div id="thesis-sync-banner" class="sync-chip" hidden></div>
+              <div class="section-intro panel-action-row">
+                <p>
+                  Tự đối chiếu tủ bài báo cũ từ MINDA <code>/research</code> và chắt lọc Top bài mới có công nghệ hay nhất.
+                </p>
+                <button type="button" id="run-research-btn" class="secondary-btn compact-btn">
+                  Săn bài báo hay nhất
+                </button>
+              </div>
+              <div id="report-list" class="card-list" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <!-- Panel 3: Submit New Research Request -->
+          <div class="tab-panel" role="tabpanel" aria-labelledby="tab-ask" hidden="until-found">
+            <div class="panel-inner">
+              <form id="request-form" class="request-form" aria-labelledby="ask-heading">
+                <h2 id="ask-heading" class="section-heading">Đặt chủ đề cho Hội đồng Nghiên cứu</h2>
+                <p class="form-hint">
+                  Yêu cầu được xử lý trực tiếp trên máy chủ VPS (~1–2 phút) và tự động trả báo cáo về Tab 2.
+                </p>
+
+                <div class="field">
+                  <label class="field-label" for="req-topic">
+                    Chủ đề hoặc câu hỏi nghiên cứu <span aria-hidden="true">*</span>
+                  </label>
+                  <span id="req-topic-hint" class="field-hint">Tối thiểu 5 ký tự, tối đa 300 ký tự.</span>
+                  <input
+                    id="req-topic"
+                    name="topic"
+                    type="text"
+                    class="text-input"
+                    required
+                    minlength="5"
+                    maxlength="300"
+                    enterkeyhint="next"
+                    aria-describedby="req-topic-hint"
+                    aria-invalid="false"
+                    data-error="req-topic-error"
+                    placeholder="VD: Evidential Concept Bottleneck cho nhận diện hành vi học tập từ video"
+                  />
+                  <div id="req-topic-error" class="error-msg">
+                    <span role="img" aria-label="Lỗi">❌</span> Chủ đề cần tối thiểu 5 ký tự.
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="req-focus">Trọng tâm / Ràng buộc kỹ thuật (tùy chọn)</label>
+                  <input
+                    id="req-focus"
+                    name="focus"
+                    type="text"
+                    class="text-input"
+                    maxlength="200"
+                    enterkeyhint="next"
+                    placeholder="VD: So sánh chi phí VRAM chạy được trên Kaggle T4, chú ý nhãn bất định"
+                  />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="req-depth">Độ sâu phân tích</label>
+                  <select id="req-depth" name="depth" class="text-input">
+                    <option value="deep" selected>Chuyên sâu (4 vai chuyên gia đầy đủ)</option>
+                    <option value="quick">Nhanh (tóm tắt cốt lõi + paper chính)</option>
+                  </select>
+                </div>
+
+                <button type="submit" id="req-submit-btn" class="primary-btn">
+                  Gửi yêu cầu Research ngay
+                </button>
+                <p id="req-feedback" class="form-feedback" role="status" aria-live="polite"></p>
+              </form>
+
+              <div class="queue-section">
+                <h3 class="queue-heading">Lịch sử yêu cầu gần đây</h3>
+                <div id="request-list" class="card-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Modal Dialog: Full Research Report Reader -->
+    <dialog id="report-dialog" class="modal-dialog" closedby="any" aria-labelledby="dialog-report-title">
+      <div class="dialog-header">
+        <div class="dialog-title-wrap">
+          <span id="dialog-report-meta" class="dialog-meta"></span>
+          <h2 id="dialog-report-title" class="dialog-title">Chi tiết báo cáo</h2>
+        </div>
+        <button type="button" id="close-report-dialog" class="close-btn" aria-label="Đóng báo cáo">✕</button>
+      </div>
+      <div id="dialog-report-body" class="dialog-body"></div>
+      <div class="dialog-footer">
+        <button type="button" id="footer-close-report" class="secondary-btn">Đóng</button>
+      </div>
+    </dialog>
+
+    <!-- Modal Dialog: Settings & Color Scheme Toggle -->
+    <dialog id="settings-dialog" class="modal-dialog settings-dialog" closedby="any" aria-labelledby="settings-title">
+      <div class="dialog-header">
+        <h2 id="settings-title" class="dialog-title">Cài đặt ứng dụng</h2>
+        <button type="button" id="close-settings-dialog" class="close-btn" aria-label="Đóng cài đặt">✕</button>
+      </div>
+      <div class="dialog-body">
+        <div class="setting-group">
+          <p class="setting-label">Giao diện hiển thị (Sáng / Tối)</p>
+          <p id="theme-system-note" class="setting-sub">Theo hệ thống</p>
+          <div class="theme-options" role="group" aria-label="Chọn chế độ màu">
+            <button type="button" class="theme-opt-btn" data-theme-choice="system">Hệ thống</button>
+            <button type="button" class="theme-opt-btn" data-theme-choice="light">Sáng</button>
+            <button type="button" class="theme-opt-btn" data-theme-choice="dark">Tối</button>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <p class="setting-label">Tài khoản &amp; Trạng thái kết nối</p>
+          <p id="account-info" class="setting-sub">Chưa đăng nhập</p>
+          <button type="button" id="logout-btn" class="secondary-btn">Đăng xuất</button>
+        </div>
+
+        <div class="setting-group">
+          <p class="setting-label">Cài ra màn hình chính điện thoại (PWA)</p>
+          <p class="setting-sub">
+            iPhone (Safari): bấm nút Chia sẻ → <strong>Thêm vào MH chính</strong>. Android (Chrome): bấm menu ⋮ → <strong>Cài đặt ứng dụng</strong>.
+          </p>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" id="footer-close-settings" class="primary-btn">Xong</button>
+      </div>
+    </dialog>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

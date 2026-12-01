@@ -1,0 +1,23 @@
+# Environment & secrets
+.env
+.env.local
+web/.env
+web/.env.local
+*service-account*.json
+firebase-debug.log*
+firestore-debug.log*
+
+# Python & Local DB
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+output/
+data/
+
+# Node / Vite / Firebase
+node_modules/
+web/node_modules/
+web/dist/
+.firebase/

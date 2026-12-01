@@ -1,0 +1,183 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — AI Research Radar (Single-Owner App)
+// ===============================================================
+//
+// Authority model:
+//   - Single verified human owner authenticated via Firebase Auth
+//     (email_verified == true && email matches owner address).
+//   - Background pipelines (GitHub Actions) access Firestore via the
+//     Firebase Admin SDK, which bypasses Security Rules by design.
+//
+// Collections:
+//
+// 1. Collection: radar_items
+//    Document ID: {itemId} (deterministic source item key / hash)
+//    Access: Owner read-only; client writes forbidden (Admin SDK only).
+//    Expected fields (written by backend pipeline):
+//      - title, summary, url, source, category, publishedAt, etc.
+//
+// 2. Collection: research_reports
+//    Document ID: {reportId}
+//    Access: Owner read-only; client writes forbidden (Admin SDK only).
+//    Expected fields (written by backend pipeline):
+//      - topic, focus, depth, content/sections, citations, createdAt, etc.
+//
+// 3. Collection: system_meta
+//    Document ID: {docId} (e.g., pipeline run status / watermarks)
+//    Access: Owner read-only; client writes forbidden (Admin SDK only).
+//
+// 4. Collection: research_requests
+//    Document ID: {reqId} (auto-generated ID)
+//    Access: Owner read; owner create (validated, status == 'pending');
+//            client updates forbidden (Admin SDK handles state transitions);
+//            owner delete allowed only when status is 'pending' or 'failed'.
+//    Fields (strict schema on create):
+//      - topic: string (required, 5..300 chars)
+//      - focus: string (required, 0..200 chars)
+//      - depth: string (required, enum: 'quick' | 'deep')
+//      - status: string (required, must be 'pending' on create)
+//      - createdAt: timestamp (required, must equal request.time)
+//      - requestedBy: string (required, must equal request.auth.token.email)
+//
+// 5. Collection: bookmarks
+//    Document ID: {docId} (e.g., "{itemType}_{itemId}")
+//    Access: Owner read/delete; owner create/update (validated).
+//    Fields (strict schema on create and update):
+//      - itemType: string (required, enum: 'radar' | 'report')
+//      - itemId: string (required, 1..128 chars)
+//      - title: string (required, 1..300 chars)
+//      - url: string (required, 0..1000 chars)
+//      - savedAt: timestamp (required, must equal request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Verify the request comes from a signed-in Firebase Auth user.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verify the single verified owner account.
+    // To transfer ownership, update the email literal on the last line below.
+    function isOwner() {
+      return isAuthenticated()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
+        && request.auth.token.email == 'studenthcmhm@gmail.com';
+    }
+
+    // Reject documents containing unexpected/extra fields.
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Ensure all required fields are present on the resulting document.
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate string type and enforce inclusive character length bounds.
+    function isStringWithLength(value, minLen, maxLen) {
+      return value is string
+        && value.size() >= minLen
+        && value.size() <= maxLen;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Validate strict schema, types, bounds, and server timestamp for
+    // client-submitted deep research requests.
+    function isValidResearchRequest() {
+      let data = request.resource.data;
+      let fields = ['topic', 'focus', 'depth', 'status', 'createdAt', 'requestedBy'];
+      return hasOnlyAllowedFields(fields)
+        && hasRequiredFields(fields)
+        && isStringWithLength(data.topic, 5, 300)
+        && isStringWithLength(data.focus, 0, 200)
+        && data.depth is string
+        && data.depth in ['quick', 'deep']
+        && data.status is string
+        && data.status == 'pending'
+        && data.requestedBy is string
+        && data.requestedBy == request.auth.token.email
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    // Validate strict schema, types, bounds, and server timestamp for
+    // bookmarks on both create and update.
+    function isValidBookmark() {
+      let data = request.resource.data;
+      let fields = ['itemType', 'itemId', 'title', 'url', 'savedAt'];
+      return hasOnlyAllowedFields(fields)
+        && hasRequiredFields(fields)
+        && data.itemType is string
+        && data.itemType in ['radar', 'report']
+        && isStringWithLength(data.itemId, 1, 128)
+        && isStringWithLength(data.title, 1, 300)
+        && isStringWithLength(data.url, 0, 1000)
+        && data.savedAt is timestamp
+        && data.savedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Curated AI research feed items — written exclusively via Admin SDK.
+    match /radar_items/{itemId} {
+      allow read: if isOwner();
+      allow write: if false;
+    }
+
+    // Synthesized deep-dive research reports — written exclusively via Admin SDK.
+    match /research_reports/{reportId} {
+      allow read: if isOwner();
+      allow write: if false;
+    }
+
+    // Pipeline metadata and sync status — written exclusively via Admin SDK.
+    match /system_meta/{docId} {
+      allow read: if isOwner();
+      allow write: if false;
+    }
+
+    // User-submitted research queue — owner creates 'pending' requests;
+    // Admin SDK performs status transitions; owner may cancel pending/failed items.
+    match /research_requests/{reqId} {
+      allow read: if isOwner();
+      allow create: if isOwner() && isValidResearchRequest();
+      allow update: if false;
+      allow delete: if isOwner()
+        && resource != null
+        && 'status' in resource.data
+        && resource.data.status in ['pending', 'failed'];
+    }
+
+    // Personal saved bookmarks — owner full CRUD with strict schema validation.
+    match /bookmarks/{docId} {
+      allow read, delete: if isOwner();
+      allow create, update: if isOwner() && isValidBookmark();
+    }
+
+    // ===============================================================
+    // Default Deny-All Fallback
+    // ===============================================================
+
+    // Explicitly deny all other collections, subcollections, and paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

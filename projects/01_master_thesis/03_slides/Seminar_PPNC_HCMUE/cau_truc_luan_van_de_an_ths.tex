@@ -1,0 +1,408 @@
+\documentclass[aspectratio=169,10pt,xcolor=table]{beamer}
+
+% --- CẤU HÌNH ĐA TRÌNH BIÊN DỊCH (XeLaTeX khuyến nghị / pdfLaTeX fallback) ---
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T5]{fontenc}
+  \usepackage[vietnamese]{babel}
+  \usepackage{lmodern}
+\else
+  \usepackage{fontspec}
+  \setmainfont{Times New Roman}
+  \setsansfont{Arial}
+  \setmonofont[Scale=0.9]{Courier New}
+\fi
+
+% --- GÓI TOÁN, BẢNG BIỂU & ĐỒ HỌA VECTOR ---
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+% --- THEME GỐC MÀU ĐỎ CỦA THẦY THỊNH (CambridgeUS + beaver) ---
+\usetheme{CambridgeUS}
+\usecolortheme{beaver}
+\setbeamertemplate{itemize items}[ball]
+\setbeamertemplate{enumerate items}[ball]
+\setbeamertemplate{navigation symbols}{}
+
+\definecolor{darkredhcmue}{RGB}{161, 1, 3}
+\definecolor{beaverRed}{RGB}{139, 0, 0}
+\definecolor{accentblue}{RGB}{0, 51, 153}
+\definecolor{lightgreen}{RGB}{0, 128, 0}
+\definecolor{warnAmber}{RGB}{180, 105, 0}
+\definecolor{softRed}{RGB}{253, 243, 243}
+\definecolor{softGray}{RGB}{246, 247, 249}
+\definecolor{softBlue}{RGB}{240, 245, 252}
+\definecolor{softGreen}{RGB}{238, 249, 242}
+\definecolor{softAmber}{RGB}{254, 249, 235}
+\definecolor{slateText}{RGB}{51, 65, 85}
+\definecolor{borderGray}{RGB}{203, 213, 225}
+
+% --- HEADLINE & FOOTLINE CHUẨN MẪU THẦY THỊNH ---
+\newcommand{\tenmon}{Phương pháp nghiên cứu khoa học}
+
+\setbeamertemplate{headline}{%
+  \leavevmode%
+  \hbox{%
+  \begin{beamercolorbox}[wd=.5\paperwidth,ht=2.4ex,dp=1.1ex,right]{section in head/foot}%
+    \usebeamerfont{section in head/foot}\textbf{\tenmon}\hspace*{2ex}
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.5\paperwidth,ht=2.4ex,dp=1.1ex,left]{subsection in head/foot}%
+    \usebeamerfont{subsection in head/foot}\hspace*{2ex}\insertsectionhead
+  \end{beamercolorbox}}%
+  \vskip0pt%
+}
+
+\setbeamertemplate{footline}{%
+  \leavevmode%
+  \hbox{%
+  \begin{beamercolorbox}[wd=.35\paperwidth,ht=2.4ex,dp=1.1ex,left]{author in head/foot}%
+    \usebeamerfont{author in head/foot}\hspace*{2ex}\textbf{Nguyễn Lê Minh Ngọc}
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.35\paperwidth,ht=2.4ex,dp=1.1ex,center]{title in head/foot}%
+    \usebeamerfont{title in head/foot}\textbf{KHMT837026 (KHMT\_K37\_NC)}
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.3\paperwidth,ht=2.4ex,dp=1.1ex,right]{date in head/foot}%
+    \usebeamerfont{date in head/foot}Tp. Hồ Chí Minh, 28/11/2026\hspace*{2ex}\insertframenumber{} / \inserttotalframenumber\hspace*{2ex}
+  \end{beamercolorbox}}%
+  \vskip0pt%
+}
+
+% --- TIỆN ÍCH TRÌNH BÀY ---
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\newcommand{\notebox}[3]{%
+  \begin{tikzpicture}
+    \node[rounded corners=3.5pt,fill=#1,draw=#2,line width=0.8pt,inner xsep=10pt,inner ysep=5.5pt,text width=\dimexpr\textwidth-24pt\relax,font=\small] {#3};
+  \end{tikzpicture}%
+}
+
+\newcommand{\agendarow}[3]{%
+  \begin{tikzpicture}
+    \node[rounded corners=4pt,fill=softGray,draw=borderGray,line width=0.7pt,inner xsep=10pt,inner ysep=7.5pt,text width=\dimexpr\textwidth-24pt\relax,align=left] {%
+      {\makebox[1.45cm][l]{\textbf{\color{darkredhcmue}\normalsize Mục #1}}%
+      \textbf{\color{black}\normalsize #2}\quad---\quad{\small\color{slateText} #3}}%
+    };
+  \end{tikzpicture}\\[0.38em]%
+}
+
+\tikzset{
+  stagebox/.style={
+    rounded corners=4pt, draw=#1, fill=#1!7, line width=0.95pt,
+    text width=4.05cm, minimum height=1.75cm, align=center, inner xsep=7pt, inner ysep=6pt
+  },
+  chapcard/.style={
+    rounded corners=4pt, draw=#1, fill=#1!6, line width=0.85pt,
+    text width=3.90cm, minimum height=1.82cm, anchor=north, align=left, inner xsep=6pt, inner ysep=5pt
+  },
+  endcard/.style={
+    rounded corners=4pt, draw=#1, fill=#1!6, line width=0.9pt,
+    text width=3.92cm, minimum height=3.95cm, anchor=north, align=left, inner xsep=7pt, inner ysep=7pt
+  },
+  aiflow/.style={
+    rounded corners=3.5pt, draw=#1, fill=#1!10, line width=0.85pt,
+    text width=2.65cm, minimum height=1.08cm, align=center, font=\footnotesize\bfseries, inner sep=5pt
+  },
+  flowarr/.style={-{Stealth[length=2.4mm]}, line width=1.15pt, color=darkredhcmue}
+}
+
+% --- TRANG BÌA (CHỈ TÊN CHUYÊN ĐỀ VÀ NGÀY THÁNG NĂM) ---
+\title{\texorpdfstring{\textbf{\Large Cấu trúc Cơ bản của Luận văn}\\[0.25em]\textbf{\Large và Đề án Thạc sĩ}}{Cấu trúc Cơ bản của Luận văn và Đề án Thạc sĩ}}
+\subtitle{}
+\author{}
+\institute{}
+\date{Tp. Hồ Chí Minh, ngày 28 tháng 11 năm 2026}
+
+\begin{document}
+
+% ==============================================================================
+% SLIDE 1: TRANG BÌA
+% ==============================================================================
+\begin{frame}[plain]
+  \titlepage
+\end{frame}
+
+% ==============================================================================
+% SLIDE 2: NỘI DUNG TRÌNH BÀY
+% ==============================================================================
+\begin{frame}{\large Nội Dung Trình Bày}
+  \vspace{0.1em}
+  \centering
+  \agendarow{1}{Tổng quan}{Vai trò đánh giá năng lực nghiên cứu \& kiến trúc tổng thể 3 phần}
+  \agendarow{2}{Cấu trúc cơ bản}{Phần mở đầu, Phần nội dung chính (Mở đầu \& các chương) và Phần kết thúc}
+  \agendarow{3}{Luận văn vs. Đề án Thạc sĩ}{Định hướng học thuật vs. ứng dụng \& Bảng so sánh chi tiết}
+  \agendarow{4}{Kết luận}{Ý nghĩa bố cục \& Liên hệ đặc thù ngành Kỹ thuật, AI và Học máy}
+\end{frame}
+
+% ==============================================================================
+% PHẦN 1: TỔNG QUAN
+% ==============================================================================
+\section{1. Tổng quan}
+
+% SLIDE 3
+\begin{frame}{\large 1. Tổng Quan Về Luận Văn và Đề Án Thạc Sĩ}
+  \vspace{-0.15em}
+  \notebox{softRed}{darkredhcmue}{%
+    \textbf{\color{darkredhcmue}Bản chất:} Luận văn và đề án thạc sĩ là công trình học thuật nhằm \textbf{đánh giá năng lực nghiên cứu, phân tích và vận dụng kiến thức chuyên môn} của học viên trong quá trình đào tạo sau đại học.%
+  }
+
+  \vspace{0.85em}
+  \centering
+  \begin{tikzpicture}
+    \node[stagebox=accentblue] (p1) at (0, 0) {%
+      {\normalsize\bfseries\color{accentblue}1. Phần Mở Đầu}\\[0.35em]
+      {\footnotesize Thông tin nhận diện,\\[-1pt]tổng quan và định hướng\\[-1pt]ban đầu cho công trình}%
+    };
+    \node[stagebox=darkredhcmue] (p2) at (4.95, 0) {%
+      {\normalsize\bfseries\color{darkredhcmue}2. Phần Nội Dung Chính}\\[0.35em]
+      {\footnotesize Trọng tâm nghiên cứu,\\[-1pt]triển khai theo các chương\\[-1pt]logic và khoa học}%
+    };
+    \node[stagebox=lightgreen] (p3) at (9.90, 0) {%
+      {\normalsize\bfseries\color{lightgreen}3. Phần Kết Thúc}\\[0.35em]
+      {\footnotesize Tổng hợp kết quả,\\[-1pt]tài liệu tham khảo\\[-1pt]và phụ lục minh chứng}%
+    };
+    \draw[flowarr] (p1.east) -- (p2.west);
+    \draw[flowarr] (p2.east) -- (p3.west);
+  \end{tikzpicture}
+
+  \vspace{0.85em}
+  \notebox{softGray}{borderGray}{%
+    \centering\color{slateText}Mỗi phần đảm nhận một vai trò riêng, liên kết chặt chẽ tạo nên công trình \textbf{logic, khoa học và hoàn chỉnh}.%
+  }
+\end{frame}
+
+% ==============================================================================
+% PHẦN 2: CẤU TRÚC CƠ BẢN
+% ==============================================================================
+\section{2. Cấu trúc cơ bản}
+
+% SLIDE 4
+\begin{frame}{\large 2.1. Phần Mở Đầu}
+  \vspace{-0.1em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} Thành phần của Phần mở đầu}
+      \vspace{0.4em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.38em}
+        \item Trang bìa và thông tin học viên.
+        \item Trang phụ bìa.
+        \item Lời cam đoan và lời cảm ơn.
+        \item Mục lục.
+        \item Danh mục chữ viết tắt, bảng biểu và hình ảnh.
+        \item Tóm tắt luận văn hoặc đề án.
+        \item \textbf{Phần giới thiệu đề tài.}
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.48\textwidth}
+      \begin{tikzpicture}
+        \node[rounded corners=4pt,fill=softBlue,draw=accentblue,line width=0.9pt,inner xsep=10pt,inner ysep=9pt,text width=6.2cm,align=left] {%
+          {\normalsize\bfseries\color{accentblue}Trọng tâm: Phần giới thiệu đề tài}\\[0.45em]
+          \begin{minipage}{5.9cm}\small
+            \begin{itemize}
+              \setlength{\itemsep}{0.38em}
+              \item \textbf{Lý do} chọn đề tài.
+              \item \textbf{Mục tiêu} nghiên cứu.
+              \item \textbf{Đối tượng} và \textbf{phạm vi} nghiên cứu.
+              \item \textbf{Phương pháp} nghiên cứu.
+              \item \textbf{Ý nghĩa khoa học} và \textbf{thực tiễn} của đề tài.
+            \end{itemize}
+          \end{minipage}%
+        };
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% SLIDE 5
+\begin{frame}{\large 2.2. Phần Nội Dung Chính}
+  \vspace{-0.35em}
+  \notebox{softAmber}{warnAmber}{%
+    \textbf{\color{warnAmber}Mở đầu:}\; Trình bày lý do chọn đề tài, mục tiêu, đối tượng--phạm vi, phương pháp nghiên cứu, đóng góp mới và bố cục công trình.%
+  }
+
+  \vspace{0.22em}
+  \centering
+  \begin{tikzpicture}
+    \node[chapcard=accentblue, minimum height=1.65cm, inner ysep=4.5pt] (c1) at (0, 0) {%
+      {\footnotesize\bfseries\color{accentblue}Chương 1: Tổng quan \& Lý thuyết}\\[0.15em]
+      {\scriptsize Tổng quan công trình liên quan, nền tảng, phương pháp đã có \& xác định vấn đề nghiên cứu.}%
+    };
+    \node[chapcard=accentblue, minimum height=1.65cm, inner ysep=4.5pt] (c2) at (4.92, 0) {%
+      {\footnotesize\bfseries\color{accentblue}Chương 2: Phương pháp NC}\\[0.15em]
+      {\scriptsize Quy trình, công cụ giải quyết: thu thập dữ liệu, thiết kế mô hình, thuật toán hoặc phân tích.}%
+    };
+    \node[chapcard=darkredhcmue, minimum height=1.65cm, inner ysep=4.5pt] (c3) at (9.84, 0) {%
+      {\footnotesize\bfseries\color{darkredhcmue}Chương 3: Đề xuất / Thực trạng}\\[0.15em]
+      {\scriptsize Giải pháp, mô hình đề xuất; với đề tài ứng dụng có thể phân tích thực trạng \& vấn đề cần xử lý.}%
+    };
+
+    \node[chapcard=lightgreen, minimum height=1.55cm, inner ysep=4.5pt] (c4) at (2.46, -2.62) {%
+      {\footnotesize\bfseries\color{lightgreen}Chương 4: Thực nghiệm \& Đánh giá}\\[0.15em]
+      {\scriptsize Triển khai, thiết lập thực nghiệm và đánh giá hiệu quả qua bảng biểu, biểu đồ, chỉ số.}%
+    };
+    \node[chapcard=darkredhcmue, minimum height=1.55cm, inner ysep=4.5pt] (c5) at (7.38, -2.62) {%
+      {\footnotesize\bfseries\color{darkredhcmue}Chương 5: Giải pháp \& Phát triển}\\[0.15em]
+      {\scriptsize Tổng hợp kết quả, đề xuất ứng dụng, phân tích hạn chế và định hướng phát triển tương lai.}%
+    };
+
+    \draw[flowarr] (c1.east) -- (c2.west);
+    \draw[flowarr] (c2.east) -- (c3.west);
+    \draw[flowarr] (c4.east) -- (c5.west);
+  \end{tikzpicture}
+
+  \vspace{0.18em}
+  {\footnotesize\color{slateText}\textit{Lưu ý:} Tùy yêu cầu chương trình đào tạo và đặc thù đề tài, phần nội dung chính có thể tổ chức thành \textbf{3, 4 hoặc 5 chương}.}
+\end{frame}
+
+% SLIDE 6
+\begin{frame}{\large 2.3. Phần Kết Thúc}
+  \vspace{0.15em}
+  \centering
+  \begin{tikzpicture}
+    \node[endcard=darkredhcmue] (e1) at (0, 0) {%
+      {\normalsize\bfseries\color{darkredhcmue}\centering 1. Kết luận \& Kiến nghị\par}\vspace{0.55em}
+      \raggedright\small
+      \begin{itemize}
+        \setlength{\itemsep}{0.45em}
+        \item Tổng hợp các kết quả quan trọng đã đạt được.
+        \item \textbf{Đối chiếu trực tiếp} với mục tiêu nghiên cứu ban đầu.
+        \item Đề xuất kiến nghị thực tiễn hoặc hướng tiếp nối.
+      \end{itemize}%
+    };
+
+    \node[endcard=accentblue] (e2) at (4.86, 0) {%
+      {\normalsize\bfseries\color{accentblue}\centering 2. Tài liệu tham khảo\par}\vspace{0.55em}
+      \raggedright\small
+      \begin{itemize}
+        \setlength{\itemsep}{0.45em}
+        \item Thể hiện đầy đủ các nguồn học thuật đã sử dụng.
+        \item Đảm bảo minh bạch tri thức và \textbf{khớp 2 chiều} với trích dẫn trong nội dung.
+      \end{itemize}%
+    };
+
+    \node[endcard=lightgreen] (e3) at (9.72, 0) {%
+      {\normalsize\bfseries\color{lightgreen}\centering 3. Phụ lục\par}\vspace{0.55em}
+      \raggedright\small
+      \begin{itemize}
+        \setlength{\itemsep}{0.45em}
+        \item Cung cấp thông tin bổ trợ chi tiết:
+        \item Dữ liệu, mã nguồn, bảng khảo sát.
+        \item Hình ảnh và các nội dung kỹ thuật chi tiết.
+      \end{itemize}%
+    };
+  \end{tikzpicture}
+\end{frame}
+
+% ==============================================================================
+% PHẦN 3: SỰ KHÁC BIỆT GIỮA LUẬN VĂN VÀ ĐỀ ÁN THẠC SĨ
+% ==============================================================================
+\section{3. Luận văn vs. Đề án ThS}
+
+% SLIDE 7
+\begin{frame}{\large 3.1. Định Hướng Khác Biệt \& Yêu Cầu Chung}
+  \vspace{0.05em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{tikzpicture}
+        \node[rounded corners=4pt,fill=softRed,draw=darkredhcmue,line width=0.95pt,inner xsep=10pt,inner ysep=8pt,text width=6.15cm,minimum height=3.15cm,align=left] {%
+          {\normalsize\bfseries\color{darkredhcmue}Luận văn Thạc sĩ (Nghiên cứu)}\\[0.45em]
+          \begin{minipage}{5.85cm}\small
+            \begin{itemize}
+              \setlength{\itemsep}{0.4em}
+              \item Tập trung vào \textbf{nghiên cứu học thuật}.
+              \item Làm rõ vấn đề nghiên cứu, phát triển hoặc kiểm chứng phương pháp.
+              \item Tạo ra \textbf{đóng góp mới về mặt khoa học}.
+            \end{itemize}
+          \end{minipage}%
+        };
+      \end{tikzpicture}
+    \end{column}
+
+    \begin{column}{0.48\textwidth}
+      \begin{tikzpicture}
+        \node[rounded corners=4pt,fill=softBlue,draw=accentblue,line width=0.95pt,inner xsep=10pt,inner ysep=8pt,text width=6.15cm,minimum height=3.15cm,align=left] {%
+          {\normalsize\bfseries\color{accentblue}Đề án Thạc sĩ (Ứng dụng)}\\[0.45em]
+          \begin{minipage}{5.85cm}\small
+            \begin{itemize}
+              \setlength{\itemsep}{0.4em}
+              \item Hướng đến giải quyết \textbf{vấn đề thực tiễn}.
+              \item Vận dụng kiến thức chuyên môn vào thực tế.
+              \item Xây dựng giải pháp hoặc triển khai \textbf{sản phẩm, mô hình, quy trình} có tính ứng dụng.
+            \end{itemize}
+          \end{minipage}%
+        };
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+
+  \vspace{0.85em}
+  \notebox{softGreen}{lightgreen}{%
+    \textbf{\color{lightgreen}Yêu cầu chung bắt buộc cho cả hai loại hình:} Tính khoa học $\cdot$ Tính logic $\cdot$ Sự minh bạch trong phương pháp $\cdot$ Khả năng chứng minh kết quả.%
+  }
+\end{frame}
+
+% SLIDE 8
+\begin{frame}{\large 3.2. Bảng So Sánh Sự Khác Biệt Giữa Luận Văn và Đề Án Thạc Sĩ}
+  \vspace{-0.05em}
+  \small
+  {\setlength{\tabcolsep}{7pt}\renewcommand{\arraystretch}{1.42}%
+  \begin{tabularx}{\textwidth}{L{0.22\textwidth} Y Y}
+    \rowcolor{darkredhcmue}
+    \color{white}\textbf{Tiêu chí} &
+    \color{white}\textbf{Luận văn Thạc sĩ} &
+    \color{white}\textbf{Đề án Thạc sĩ} \\
+    \textbf{Cơ sở pháp lý} & Điều 8 \& 9, TT 23/2021/TT-BGDĐT & Điều 11, TT 23/2021/TT-BGDĐT \\
+    \rowcolor{softRed}
+    \textbf{Khối lượng \& thời gian} & \textbf{12--15 tín chỉ}, tối thiểu \textbf{06 tháng} & \textbf{6--9 tín chỉ}, tối thiểu \textbf{03 tháng} \\
+    \textbf{Mục tiêu cốt lõi} & Phát triển tri thức, mô hình, thuật toán mới có giá trị học thuật & Vận dụng kiến thức xây dựng giải pháp, sản phẩm giải quyết bài toán thực tiễn \\
+    \rowcolor{softRed}
+    \textbf{Hội đồng đánh giá} & $\ge$\,5 thành viên & Hội đồng thẩm định hướng ứng dụng \\
+    \textbf{Trọng tâm cấu trúc} & Lý thuyết $\rightarrow$ Mô hình đề xuất $\rightarrow$ Thực nghiệm kiểm chứng & Lý luận $\rightarrow$ Thực trạng $\rightarrow$ Giải pháp và thực nghiệm \\
+    \bottomrule
+  \end{tabularx}}
+\end{frame}
+
+% ==============================================================================
+% PHẦN 4: KẾT LUẬN
+% ==============================================================================
+\section{4. Kết luận}
+
+% SLIDE 9
+\begin{frame}{\large 4. Kết Luận}
+  \vspace{-0.15em}
+  \begin{itemize}\small
+    \setlength{\itemsep}{0.42em}
+    \item \textbf{Vai trò của bố cục hợp lý:} Tổ chức công trình có hệ thống, làm rõ \textbf{mục tiêu, phương pháp, kết quả} và \textbf{đóng góp} của người học.
+    \item \textbf{Đặc thù ngành Kỹ thuật, Công nghệ --- AI \& Học máy:} Phải thể hiện xuyên suốt mối liên hệ chặt chẽ giữa 4 mắt xích:
+  \end{itemize}
+
+  \vspace{0.45em}
+  \centering
+  \begin{tikzpicture}
+    \node[aiflow=accentblue] (a1) at (0, 0) {Tổng quan\\lý thuyết};
+    \node[aiflow=darkredhcmue] (a2) at (3.60, 0) {Phương pháp\\đề xuất};
+    \node[aiflow=lightgreen] (a3) at (7.20, 0) {Thực nghiệm\\\& Đánh giá};
+    \node[aiflow=warnAmber] (a4) at (10.80, 0) {Khả năng\\ứng dụng};
+    \draw[flowarr] (a1.east) -- (a2.west);
+    \draw[flowarr] (a2.east) -- (a3.west);
+    \draw[flowarr] (a3.east) -- (a4.west);
+  \end{tikzpicture}
+
+  \vspace{0.6em}
+  \notebox{softRed}{darkredhcmue}{%
+    \centering\color{black}Qua đó, công trình không chỉ đáp ứng chuẩn học thuật mà còn chứng minh trọn vẹn \textbf{\color{darkredhcmue}năng lực nghiên cứu, giải quyết vấn đề và phát triển giải pháp} của học viên.%
+  }
+
+  \vspace{0.45em}
+  {\normalsize\bfseries\color{darkredhcmue}\textit{Cảm ơn thầy và các bạn đã lắng nghe!}}
+\end{frame}
+
+\end{document}

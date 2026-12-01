@@ -1,0 +1,4 @@
+OpenAlex API Terms & License Notice
+Notice URL: https://help.openalex.org/
+User must review OpenAlex terms of service and verify individual paper open-access licenses before redistribution.
+Recorded at: 2026-11-27T18:50:15+07:00

@@ -1,0 +1,61 @@
+name: "Team 2 — Daily Research Panel (07:30 VN)"
+
+on:
+  schedule:
+    # 00:30 UTC = 07:30 sáng giờ Việt Nam (UTC+7)
+    - cron: "30 0 * * *"
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Chủ đề nghiên cứu tùy chọn (để trống để tự động chọn)"
+        required: false
+        default: ""
+      focus:
+        description: "Trọng tâm nghiên cứu bổ sung"
+        required: false
+        default: ""
+      depth:
+        description: "Mức độ phân tích (quick hoặc deep)"
+        required: false
+        default: "deep"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: team2-daily-research
+  cancel-in-progress: false
+
+jobs:
+  run-daily-research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run Team 2 Autonomous Research Panel
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIRESTORE_DATABASE_ID: ${{ vars.FIRESTORE_DATABASE_ID || '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${{ github.event.inputs.topic }}" ]; then
+            python -m agents.team_research --mode topic \
+              --topic "${{ github.event.inputs.topic }}" \
+              --focus "${{ github.event.inputs.focus }}" \
+              --depth "${{ github.event.inputs.depth || 'deep' }}"
+          else
+            python -m agents.team_research --mode daily
+          fi

@@ -1,0 +1,740 @@
+\documentclass[aspectratio=169,10pt,xcolor=table]{beamer}
+
+% --- CẤU HÌNH ĐA TRÌNH BIÊN DỊCH (XeLaTeX khuyến nghị / pdfLaTeX fallback) ---
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T5]{fontenc}
+  \usepackage[vietnamese]{babel}
+  \usepackage{lmodern}
+\else
+  \usepackage{fontspec}
+  \setmainfont{Times New Roman}
+  \setsansfont{Arial}
+  \setmonofont[Scale=0.9]{Courier New}
+\fi
+
+% --- GÓI TOÁN, BẢNG BIỂU, HÌNH ẢNH & ĐỒ HỌA VECTOR ---
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,arrows.meta,positioning}
+
+% --- THEME GỐC MÀU ĐỎ CỦA THẦY THỊNH (CambridgeUS + beaver) ---
+\usetheme{CambridgeUS}
+\usecolortheme{beaver}
+\setbeamertemplate{itemize items}[ball]
+\setbeamertemplate{enumerate items}[ball]
+\setbeamertemplate{navigation symbols}{}
+
+\definecolor{darkredhcmue}{RGB}{161, 1, 3}
+\definecolor{beaverRed}{RGB}{139, 0, 0}
+\definecolor{accentblue}{RGB}{0, 51, 153}
+\definecolor{lightgreen}{RGB}{0, 128, 0}
+\definecolor{warnAmber}{RGB}{180, 105, 0}
+\definecolor{softRed}{RGB}{253, 243, 243}
+\definecolor{softGray}{RGB}{246, 247, 249}
+\definecolor{softBlue}{RGB}{240, 245, 252}
+\definecolor{softGreen}{RGB}{238, 249, 242}
+\definecolor{softAmber}{RGB}{254, 249, 235}
+\definecolor{slateText}{RGB}{51, 65, 85}
+\definecolor{borderGray}{RGB}{203, 213, 225}
+
+% --- HEADLINE & FOOTLINE CHUẨN MẪU THẦY THỊNH ---
+\newcommand{\tenmon}{Phương pháp nghiên cứu khoa học}
+
+\setbeamertemplate{headline}{%
+  \leavevmode%
+  \hbox{%
+  \begin{beamercolorbox}[wd=.5\paperwidth,ht=2.4ex,dp=1.1ex,right]{section in head/foot}%
+    \usebeamerfont{section in head/foot}\textbf{\tenmon}\hspace*{2ex}
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.5\paperwidth,ht=2.4ex,dp=1.1ex,left]{subsection in head/foot}%
+    \usebeamerfont{subsection in head/foot}\hspace*{2ex}\insertsectionhead
+  \end{beamercolorbox}}%
+  \vskip0pt%
+}
+
+\setbeamertemplate{footline}{%
+  \leavevmode%
+  \hbox{%
+  \begin{beamercolorbox}[wd=.35\paperwidth,ht=2.4ex,dp=1.1ex,left]{author in head/foot}%
+    \usebeamerfont{author in head/foot}\hspace*{2ex}\textbf{Nguyễn Lê Minh Ngọc}
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.35\paperwidth,ht=2.4ex,dp=1.1ex,center]{title in head/foot}%
+    \usebeamerfont{title in head/foot}\textbf{KHMT837026 (KHMT\_K37\_NC)}
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.3\paperwidth,ht=2.4ex,dp=1.1ex,right]{date in head/foot}%
+    \usebeamerfont{date in head/foot}Tp. Hồ Chí Minh, 27/11/2026\hspace*{2ex}\insertframenumber{} / \inserttotalframenumber\hspace*{2ex}
+  \end{beamercolorbox}}%
+  \vskip0pt%
+}
+
+% --- TIỆN ÍCH TRÌNH BÀY ---
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\secrule}{\vspace{0.35em}\textcolor{gray!35}{\hrule height 0.5pt}\vspace{0.45em}}
+\newcommand{\notebox}[3]{%
+  \begin{tikzpicture}
+    \node[rounded corners=3.5pt,fill=#1,draw=#2,line width=0.8pt,inner xsep=10pt,inner ysep=5.5pt,text width=\dimexpr\textwidth-24pt\relax,font=\small] {#3};
+  \end{tikzpicture}%
+}
+\newcommand{\agendarow}[3]{%
+  \begin{tikzpicture}
+    \node[rounded corners=4pt,fill=softGray,draw=borderGray,line width=0.7pt,inner xsep=10pt,inner ysep=7pt,text width=\dimexpr\textwidth-24pt\relax,align=left] {%
+      {\makebox[1.85cm][l]{\textbf{\color{darkredhcmue}\normalsize Phần #1}}%
+      \textbf{\color{black}\normalsize #2}\quad---\quad{\small\color{slateText} #3}}%
+    };
+  \end{tikzpicture}\\[0.35em]%
+}
+\tikzset{
+  card/.style={
+    rounded corners=4pt, draw=#1, fill=#1!7, line width=0.9pt,
+    text width=4.18cm, minimum height=1.68cm, align=left, inner xsep=6pt, inner ysep=6pt
+  },
+  gantt/.style={
+    rounded corners=3pt, minimum height=0.95cm, text width=3.1cm,
+    align=center, font=\scriptsize\bfseries, text=white
+  },
+  garr/.style={-{Stealth[length=2.5mm]}, line width=1.2pt, color=darkredhcmue}
+}
+
+\title{\texorpdfstring{\textbf{\Large Cấu trúc Cơ bản của Công trình Khoa học}\\[0.3em]\textbf{\Large và Đạo đức trong Nghiên cứu Khoa học}}{Cấu trúc Cơ bản của Công trình Khoa học và Đạo đức trong Nghiên cứu Khoa học}}
+\subtitle{}
+\author{}
+\institute{}
+\date{Tp. Hồ Chí Minh, ngày 27 tháng 11 năm 2026}
+
+\begin{document}
+
+% ==============================================================================
+% SLIDE 1: TRANG BÌA (CHỈ TÊN CHUYÊN ĐỀ & NGÀY THÁNG NĂM)
+% ==============================================================================
+\begin{frame}[plain]
+  \titlepage
+\end{frame}
+
+% ==============================================================================
+% SLIDE 2: NỘI DUNG TRÌNH BÀY (ĐÚNG THỨ TỰ 1 -> 2 -> 3 -> 4+5)
+% ==============================================================================
+\begin{frame}{\large Nội Dung Trình Bày}
+  \vspace{0.05em}
+  \centering
+  \agendarow{1}{Bài báo \& Báo cáo khoa học}{Cấu trúc chuẩn IMRaD để công bố kết quả}
+  \agendarow{2}{Đề cương nghiên cứu}{Bản kế hoạch bảo vệ tính mới và khả thi}
+  \agendarow{3}{Luận văn \& Đề án Thạc sĩ}{Cấu trúc \& phân biệt Nghiên cứu vs. Ứng dụng}
+  \agendarow{4+5}{Đạo đức trong NCKH}{Nguyên tắc, vi phạm \& quy định QĐ 1684 HCMUE}
+
+  \vspace{0.25em}
+  \notebox{softRed}{darkredhcmue}{%
+    \centering\textbf{\color{darkredhcmue}Ví dụ xuyên suốt:} Bài báo \textbf{EngageNet} (Singh et al., ACM ICMI 2023) --- Dự đoán mức độ tham gia học tập qua video.%
+  }
+\end{frame}
+
+% ==============================================================================
+% PHẦN 1: BÀI BÁO & BÁO CÁO KHOA HỌC
+% ==============================================================================
+\section{1. Bài báo \& Báo cáo KH}
+
+% SLIDE 3
+\begin{frame}{\large 1.1. Phân Biệt Bài Báo KH vs. Báo Cáo KH \& Phần Mở Đầu}
+  \vspace{-0.2em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} Bài báo khoa học (Paper)}
+      \vspace{0.35em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.35em}
+        \item Nhấn \textbf{đóng góp mới} (\textit{novelty}).
+        \item Bắt buộc qua \textbf{bình duyệt đồng đẳng}.
+        \item Cô đọng: \textbf{4--12 trang} (IEEE, ACM).
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      {\normalsize\bfseries\color{accentblue} Báo cáo khoa học (Report)}
+      \vspace{0.35em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.35em}
+        \item Nghiệm thu đề tài, chuyên đề.
+        \item Trình bày \textbf{toàn diện} quy trình, số liệu.
+        \item Dung lượng linh hoạt, chi tiết hơn.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+
+  \secrule
+
+  {\normalsize\bfseries\color{darkredhcmue} Phần mở đầu (\textit{Front Matter}) --- 4 mục bắt buộc}
+  \vspace{0.35em}
+  \begin{itemize}\small
+    \setlength{\itemsep}{0.32em}
+    \item \textbf{Tiêu đề:} Ngắn gọn, nêu rõ đối tượng + phương pháp.
+    \item \textbf{Tác giả \& Đơn vị:} Xếp theo mức đóng góp (chuẩn ICMJE).
+    \item \textbf{Tóm tắt:} 150--300 từ (Vấn đề $\rightarrow$ Phương pháp $\rightarrow$ Kết quả $\rightarrow$ Kết luận), không trích TLTK.
+    \item \textbf{Từ khóa:} 4--6 cụm từ phục vụ tìm kiếm.
+  \end{itemize}
+\end{frame}
+
+% SLIDE 4
+\begin{frame}{\large 1.2. Cấu Trúc Thân Bài IMRaD \& Phần Cuối}
+  \vspace{-0.15em}
+  \begin{columns}[c]
+    \begin{column}{0.35\textwidth}
+      \centering
+      \begin{tikzpicture}[font=\scriptsize\bfseries]
+        \filldraw[fill=softBlue, draw=accentblue, line width=1pt]
+          (-2.3, 2.75) -- (2.3, 2.75) -- (1.15, 1.45) -- (-1.15, 1.45) -- cycle;
+        \node[align=center, color=accentblue] at (0, 2.10) {I -- Introduction\\[-1pt]{\tiny\normalfont Rộng $\rightarrow$ Gap}};
+
+        \filldraw[fill=softGreen, draw=lightgreen, line width=1pt]
+          (-1.15, 1.32) rectangle (1.15, 0.35);
+        \node[align=center, color=lightgreen] at (0, 0.84) {M -- Methods\\[-1pt]{\tiny\normalfont Dữ liệu \& Mô hình}};
+
+        \filldraw[fill=softAmber, draw=warnAmber, line width=1pt]
+          (-1.15, 0.22) rectangle (1.15, -0.75);
+        \node[align=center, color=warnAmber] at (0, -0.26) {R -- Results\\[-1pt]{\tiny\normalfont Số liệu khách quan}};
+
+        \filldraw[fill=softRed, draw=darkredhcmue, line width=1pt]
+          (-1.15, -0.88) -- (1.15, -0.88) -- (2.3, -2.18) -- (-2.3, -2.18) -- cycle;
+        \node[align=center, color=darkredhcmue] at (0, -1.56) {aD -- Discussion\\[-1pt]{\tiny\normalfont Lý giải \& Hạn chế}};
+      \end{tikzpicture}
+    \end{column}
+
+    \begin{column}{0.61\textwidth}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.55em}
+        \item \textbf{\color{accentblue}Introduction:} Bối cảnh $\rightarrow$ \textit{Research Gap} $\rightarrow$ Đóng góp chính.
+        \item \textbf{\color{lightgreen}Methods:} Dữ liệu, mô hình, độ đo --- bảo đảm \textbf{tái lập được}.
+        \item \textbf{\color{warnAmber}Results:} Bảng, biểu đồ so sánh; chỉ nêu dữ kiện khách quan.
+        \item \textbf{\color{darkredhcmue}Discussion \& Conclusion:} Lý giải kết quả, nêu hạn chế \& hướng mở.
+        \item \textbf{\color{beaverRed}Phần cuối:} Lời cảm ơn, tuyên bố đạo đức, TLTK (IEEE/APA), Phụ lục.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% SLIDE 5: VÍ DỤ PHẦN 1
+\begin{frame}{\large 1.3. Ví Dụ Thực Tế: Mổ Xẻ Bài Báo EngageNet (ACM ICMI 2023)}
+  \vspace{-0.1em}
+  \small
+  {\setlength{\tabcolsep}{6pt}\renewcommand{\arraystretch}{1.35}%
+  \begin{tabularx}{\textwidth}{L{0.27\textwidth} Y}
+    \rowcolor{darkredhcmue}
+    \color{white}\textbf{Thành phần IMRaD} &
+    \color{white}\textbf{Thể hiện trong bài báo EngageNet (9 trang)} \\
+    \textbf{Front Matter} & Tiêu đề rõ bài toán; 6 tác giả (3 đơn vị); Abstract 1 đoạn; 3 từ khóa. \\
+    \rowcolor{softRed}
+    \textbf{I -- Intro \& Related Work} & Bối cảnh học trực tuyến $\rightarrow$ Bộ cũ (DAiSEE) nhỏ, thiếu tương tác. \\
+    \textbf{M -- Methods (Mục 3--4)} & 127 người (31h, 11.311 clips), $\kappa = 0.73\text{--}0.79$, OpenFace + MARLIN, mở code GitHub. \\
+    \rowcolor{softRed}
+    \textbf{R -- Results (Mục 4--5)} & Fusion Transformer đạt \textbf{69.29\%} accuracy; kiểm chứng chéo trên EngageWild. \\
+    \textbf{aD -- Limit. \& Concl. (6--7)} & Nêu thẳng lệch lớp (\textbf{48.57\%} vs. \textbf{12.30\%}) $\rightarrow$ đề xuất \textit{weighted loss}. \\
+    \bottomrule
+  \end{tabularx}}
+\end{frame}
+
+% ==============================================================================
+% PHẦN 2: ĐỀ CƯƠNG NGHIÊN CỨU
+% ==============================================================================
+\section{2. Đề cương nghiên cứu}
+
+% SLIDE 5
+\begin{frame}{\large 2.1. Mục Đích \& Phần Mở Đầu Của Đề Cương Nghiên Cứu}
+  \vspace{-0.15em}
+  \notebox{softRed}{darkredhcmue}{%
+    \centering\textbf{\color{darkredhcmue}Đề cương = ``Bản thiết kế''} (thì tương lai): chứng minh \textbf{Đáng làm $\cdot$ Khoa học $\cdot$ Khả thi}.%
+  }
+
+  \vspace{0.7em}
+  {\normalsize\bfseries\color{darkredhcmue} Trang bìa + 5 trụ cột Phần Mở đầu}
+  \vspace{0.45em}
+  \begin{enumerate}\normalsize
+    \setlength{\itemsep}{0.45em}
+    \item \textbf{Lý do chọn đề tài:} Tính cấp thiết lý luận \& thực tiễn.
+    \item \textbf{Mục tiêu nghiên cứu:} Mục tiêu tổng quát và cụ thể.
+    \item \textbf{Câu hỏi NC / Giả thuyết:} Vấn đề cần trả lời hoặc kiểm chứng.
+    \item \textbf{Đối tượng \& Phạm vi:} Chủ thể, không gian, thời gian, dữ liệu.
+    \item \textbf{Ý nghĩa dự kiến:} Giá trị khoa học và ứng dụng thực tế.
+  \end{enumerate}
+\end{frame}
+
+% SLIDE 6
+\begin{frame}{\large 2.2. Các Phần Chính Tiếp Theo \& Tiến Độ Thực Hiện}
+  \vspace{-0.15em}
+  \begin{itemize}\normalsize
+    \setlength{\itemsep}{0.45em}
+    \item \textbf{\color{darkredhcmue}Tổng quan nghiên cứu:} Phân tích công trình trước $\rightarrow$ chốt \textbf{Research Gap}.
+    \item \textbf{\color{darkredhcmue}Phương pháp dự kiến:} Quy trình dữ liệu, mô hình đề xuất, cách đánh giá.
+    \item \textbf{\color{darkredhcmue}Dự kiến bố cục:} Phác thảo tên các chương, mục của luận văn/đề án.
+    \item \textbf{\color{darkredhcmue}Kế hoạch \& TLTK dự kiến:} Lộ trình thời gian, nguồn lực, tài liệu nền tảng.
+  \end{itemize}
+
+  \secrule
+  \centering
+  {\small\bfseries\color{darkredhcmue} Thanh tiến độ 4 giai đoạn (Gantt) trong đề cương}\\[0.45em]
+  \begin{tikzpicture}
+    \node[gantt, fill=accentblue] (g1) {GĐ 1: Tổng quan\\[-1pt]{\tiny\normalfont Tài liệu \& Dữ liệu}};
+    \node[gantt, fill=lightgreen, right=0.45cm of g1] (g2) {GĐ 2: Thực nghiệm\\[-1pt]{\tiny\normalfont Mô hình \& Đánh giá}};
+    \node[gantt, fill=warnAmber, right=0.45cm of g2] (g3) {GĐ 3: Viết bản thảo\\[-1pt]{\tiny\normalfont Phân tích \& Bàn luận}};
+    \node[gantt, fill=darkredhcmue, right=0.45cm of g3] (g4) {GĐ 4: Bảo vệ\\[-1pt]{\tiny\normalfont Quét $\le$\,20\% \& Nộp cuốn}};
+
+    \draw[garr] (g1) -- (g2);
+    \draw[garr] (g2) -- (g3);
+    \draw[garr] (g3) -- (g4);
+  \end{tikzpicture}
+\end{frame}
+
+% SLIDE 8: VÍ DỤ PHẦN 2
+\begin{frame}{\large 2.3. Ví Dụ Đề Cương NC: Phát Triển Từ Khoảng Trống Của EngageNet}
+  \vspace{0.1em}
+  \begin{itemize}\small
+    \setlength{\itemsep}{0.48em}
+    \item \textbf{\color{darkredhcmue}Tên đề tài dự kiến:} Dự đoán mức độ tham gia học tập tin cậy dựa trên VLM và ước lượng độ bất định.
+    \item \textbf{\color{darkredhcmue}Khoảng trống NC (từ EngageNet):} Mô hình hộp đen khó giải thích; chưa xử lý lệch lớp (48.57\% vs. 12.30\%) \& độ bất định nhãn.
+    \item \textbf{\color{darkredhcmue}Mục tiêu \& Câu hỏi NC:} Xây dựng mô hình \textit{Concept Bottleneck + VLM} giải thích được và đo độ tin cậy dự đoán.
+    \item \textbf{\color{darkredhcmue}Phương pháp \& Phạm vi:} Thực nghiệm trên \textbf{EngageNet} (90/11/26 người độc lập), đối chiếu \textit{baseline} 69.29\%.
+    \item \textbf{\color{darkredhcmue}Lộ trình dự kiến (6 tháng):} T1--2 Tổng quan \& dữ liệu $\rightarrow$ T3--4 Mô hình \& thực nghiệm $\rightarrow$ T5--6 Viết \& bảo vệ.
+  \end{itemize}
+\end{frame}
+
+% ==============================================================================
+% PHẦN 3: LUẬN VĂN & ĐỀ ÁN THẠC SĨ
+% ==============================================================================
+\section{3. Luận văn \& Đề án ThS}
+
+% SLIDE 7
+\begin{frame}{\large 3.1. Phân Biệt Luận Văn vs. Đề Án ThS (TT 23/2021/TT-BGDĐT)}
+  \vspace{-0.1em}
+  \small
+  {\setlength{\tabcolsep}{6pt}\renewcommand{\arraystretch}{1.38}%
+  \begin{tabularx}{\textwidth}{L{0.20\textwidth} Y Y}
+    \rowcolor{darkredhcmue}
+    \color{white}\textbf{Tiêu chí} &
+    \color{white}\textbf{Luận văn ThS (Nghiên cứu)} &
+    \color{white}\textbf{Đề án ThS (Ứng dụng)} \\
+    \textbf{Cơ sở pháp lý} & Điều 8 \& 9, TT 23/2021 & Điều 11, TT 23/2021 \\
+    \rowcolor{softRed}
+    \textbf{Khối lượng} & \textbf{12--15 TC}; tối thiểu \textbf{06 tháng} & \textbf{6--9 TC}; tối thiểu \textbf{03 tháng} \\
+    \textbf{Mục tiêu} & Tri thức, mô hình mới có tính hàn lâm & Giải pháp, sản phẩm cho bài toán thực tiễn \\
+    \rowcolor{softRed}
+    \textbf{Hội đồng} & $\ge$\,5 TV ($\ge$\,1 phản biện ngoài trường) & Hội đồng thẩm định ứng dụng \\
+    \textbf{Trọng tâm chương} & Lý thuyết $\rightarrow$ Mô hình $\rightarrow$ Thực nghiệm & Lý luận $\rightarrow$ Hiện trạng $\rightarrow$ Giải pháp \\
+    \bottomrule
+  \end{tabularx}}
+
+  \vspace{0.6em}
+  {\footnotesize\color{darkredhcmue}\textbf{Lưu ý:}} {\footnotesize Phụ lục văn bằng Thạc sĩ ghi rõ định hướng \textit{nghiên cứu} hay \textit{ứng dụng}.}
+\end{frame}
+
+% SLIDE 8
+\begin{frame}{\large 3.2. Cấu Trúc 1 Cuốn Luận Văn / Đề Án ThS (HCMUE)}
+  \vspace{0.1em}
+  \begin{columns}[T]
+    \begin{column}{0.31\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} 1. Đầu trang (La Mã)}
+      \vspace{0.4em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.38em}
+        \item Trang bìa chính/phụ
+        \item \textbf{Lời cam đoan}
+        \item Lời cảm ơn, Mục lục
+        \item Danh mục bảng, hình
+        \item Tóm tắt (Việt / Anh)
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.35\textwidth}
+      {\normalsize\bfseries\color{accentblue} 2. Nội dung (Ả Rập)}
+      \vspace{0.4em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.38em}
+        \item \textbf{Mở đầu:} Lý do, mục tiêu, phạm vi, phương pháp
+        \item \textbf{3--4 Chương:} Lý thuyết $\rightarrow$ Mô hình / Thực trạng $\rightarrow$ Kết quả
+        \item \textbf{Kết luận \& Kiến nghị}
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.31\textwidth}
+      {\normalsize\bfseries\color{lightgreen} 3. Phần cuối}
+      \vspace{0.4em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.38em}
+        \item Công trình đã công bố (nếu có)
+        \item \textbf{Tài liệu tham khảo} (IEEE / APA)
+        \item \textbf{Phụ lục:} Số liệu phụ, mã nguồn, phiếu khảo sát
+      \end{itemize}
+    \end{column}
+  \end{columns}
+
+  \vspace{1.0em}
+  \notebox{softRed}{darkredhcmue}{%
+    \centering\textbf{\color{darkredhcmue}Hình thức HCMUE:} Giấy \textbf{A4} $\cdot$ \textbf{Times New Roman 13--14} $\cdot$ Giãn dòng \textbf{1.5} $\cdot$ Lề \textbf{3--3--3--2 cm}.%
+  }
+\end{frame}
+
+% SLIDE 11: VÍ DỤ PHẦN 3
+\begin{frame}{\large 3.3. Ví Dụ Cùng Bài Toán EngageNet: Luận Văn vs. Đề Án ThS}
+  \vspace{0.15em}
+  \begin{columns}[T]
+    \begin{column}{0.47\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} Luận văn ThS (Nghiên cứu --- 12--15 TC)}
+      \vspace{0.45em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.48em}
+        \item \textbf{Mục tiêu:} Đề xuất kiến trúc mới \textbf{VLM + Concept Bottleneck + Bất định}.
+        \item \textbf{Cấu trúc:} C1 Tổng quan \& Lý thuyết $\rightarrow$ C2 Mô hình đề xuất $\rightarrow$ C3 Thực nghiệm \& \textit{Ablation} trên EngageNet.
+        \item \textbf{Đầu ra:} Luận văn hàn lâm + công bố bài báo khoa học.
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.49\textwidth}
+      {\normalsize\bfseries\color{accentblue} Đề án ThS (Ứng dụng --- 6--9 TC)}
+      \vspace{0.45em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.48em}
+        \item \textbf{Mục tiêu:} Tích hợp công cụ theo dõi tập trung vào hệ thống \textbf{LMS} tại 1 trường THPT.
+        \item \textbf{Cấu trúc:} C1 Cơ sở công nghệ $\rightarrow$ C2 Khảo sát thực trạng tại trường $\rightarrow$ C3 Xây dựng \& Thử nghiệm thực tế.
+        \item \textbf{Đầu ra:} Báo cáo đề án + phần mềm / dashboard vận hành.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% SLIDE 12
+\begin{frame}{\large 3.4. So Sánh Nhanh 4 Sản Phẩm Học Thuật}
+  \vspace{0.1em}
+  \footnotesize
+  {\setlength{\tabcolsep}{5pt}\renewcommand{\arraystretch}{1.48}%
+  \begin{tabularx}{\textwidth}{L{0.17\textwidth} Y Y Y Y}
+    \rowcolor{darkredhcmue}
+    \color{white}\textbf{Tiêu chí} &
+    \color{white}\textbf{Bài báo KH} &
+    \color{white}\textbf{Đề cương NC} &
+    \color{white}\textbf{Luận văn ThS} &
+    \color{white}\textbf{Đề án ThS} \\
+    \textbf{Thời điểm} & Sau khi có kết quả & Trước khi làm NC & Cuối khóa (NC) & Cuối khóa (Ứng dụng) \\
+    \rowcolor{softRed}
+    \textbf{Thì viết} & Quá khứ / Hiện tại & \textbf{Tương lai} & Quá khứ / Hiện tại & Quá khứ / Hiện tại \\
+    \textbf{Dung lượng} & 4--12 trang (CS) & 10--25 trang & 70--120 trang & 50--100 trang \\
+    \rowcolor{softRed}
+    \textbf{Mục tiêu} & Công bố cái mới & Bảo vệ tính khả thi & Chứng minh NCKH & Giải bài toán thực tế \\
+    \textbf{Thực nghiệm} & \textbf{Bắt buộc} & Chưa (chỉ thiết kế) & \textbf{Bắt buộc} & \textbf{Bắt buộc} (thử nghiệm) \\
+    \bottomrule
+  \end{tabularx}}
+\end{frame}
+
+% ==============================================================================
+% PHẦN 4 + 5: ĐẠO ĐỨC TRONG NGHIÊN CỨU KHOA HỌC
+% ==============================================================================
+\section{4+5. Đạo đức trong NCKH}
+
+% SLIDE 10
+\begin{frame}{\large 4.1. Khái Niệm \& 06 Nguyên Tắc Đạo Đức Khoa Học}
+  \vspace{-0.2em}
+  {\small\color{slateText}\textbf{\color{darkredhcmue}Đạo đức NCKH:} Chuẩn mực liêm chính trong nghiên cứu (Nguyễn Văn Tuấn, 2008).}
+
+  \vspace{0.55em}
+  \centering
+  \begin{tikzpicture}
+    \node[card=darkredhcmue] (p1) at (0, 2.0) {%
+      {\footnotesize\bfseries\color{darkredhcmue} 1. Thành thật tri thức}\\[0.22em]
+      {\footnotesize\color{slateText} Đặt sự thật khách quan trên hết, không gian lận.}
+    };
+    \node[card=accentblue] (p2) at (4.72, 2.0) {%
+      {\footnotesize\bfseries\color{accentblue} 2. Cẩn thận}\\[0.22em]
+      {\footnotesize\color{slateText} Sửa dữ liệu phải ghi ngày, người sửa, lý do.}
+    };
+    \node[card=lightgreen] (p3) at (9.44, 2.0) {%
+      {\footnotesize\bfseries\color{lightgreen} 3. Tự do tri thức}\\[0.22em]
+      {\footnotesize\color{slateText} Đề xuất cái mới, phản biện cái cũ vì xã hội.}
+    };
+
+    \node[card=warnAmber] (p4) at (0, 0) {%
+      {\footnotesize\bfseries\color{warnAmber} 4. Cởi mở \& Công khai}\\[0.22em]
+      {\footnotesize\color{slateText} Chia sẻ dữ liệu, bình duyệt theo logic khoa học.}
+    };
+    \node[card=accentblue] (p5) at (4.72, 0) {%
+      {\footnotesize\bfseries\color{accentblue} 5. Ghi nhận công trạng}\\[0.22em]
+      {\footnotesize\color{slateText} Đúng chuẩn đồng tác giả, trích dẫn, lời cảm ơn.}
+    };
+    \node[card=darkredhcmue] (p6) at (9.44, 0) {%
+      {\footnotesize\bfseries\color{darkredhcmue} 6. Trách nhiệm công chúng}\\[0.22em]
+      {\footnotesize\color{slateText} Công bố minh bạch, bảo vệ người tham gia NC.}
+    };
+  \end{tikzpicture}
+\end{frame}
+
+% SLIDE 11
+\begin{frame}{\large 4.2. Nhận Diện Các Hành Vi Vi Phạm Đạo Đức NCKH}
+  \vspace{-0.15em}
+  \begin{columns}[c]
+    \begin{column}{0.54\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} Bộ ba vi phạm OSTP (FFP)}
+      \vspace{0.35em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.38em}
+        \item \textbf{Fabrication:} Bịa đặt số liệu không có thật.
+        \item \textbf{Falsification:} Sửa hoặc xóa dữ liệu trái giả thuyết.
+        \item \textbf{Plagiarism:} Đạo văn \& tự đạo văn quá ngưỡng.
+      \end{itemize}
+
+      \secrule
+
+      {\normalsize\bfseries\color{accentblue} Vi phạm thường gặp khác}
+      \vspace{0.35em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.35em}
+        \item Đứng tên khống hoặc bỏ sót đồng tác giả.
+        \item Đăng trùng lặp, chẻ nhỏ bài (\textit{salami slicing}).
+        \item Lộ mật bình duyệt, xung đột lợi ích, thuê viết.
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.43\textwidth}
+      \centering
+      \includegraphics[height=0.74\textheight,width=\linewidth,keepaspectratio]{assets/infographic_vi_pham.jpg}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% SLIDE 12
+\begin{frame}{\large 5.1. Giải Pháp: Quyền Tác Giả ICMJE \& Ngăn Chặn Đạo Văn}
+  \vspace{-0.15em}
+  \begin{columns}[c]
+    \begin{column}{0.55\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} Quyền tác giả ICMJE (đủ cả 3)}
+      \vspace{0.3em}
+      \begin{enumerate}\small
+        \setlength{\itemsep}{0.3em}
+        \item Đóng góp ý tưởng / thiết kế / phân tích dữ liệu.
+        \item Phác thảo hoặc góp ý chuyên môn bản thảo.
+        \item Đọc và duyệt bản cuối trước khi nộp.
+      \end{enumerate}
+      {\footnotesize\color{slateText}\textit{*Chỉ góp kinh phí hoặc thu thập dữ liệu $\rightarrow$ ghi ở Lời cảm ơn.}}
+
+      \secrule
+
+      {\normalsize\bfseries\color{lightgreen} Quy tắc chống đạo văn}
+      \vspace{0.3em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.3em}
+        \item Chép \textbf{$\ge$ 4 từ} không ngoặc kép \& nguồn = đạo văn (AERA).
+        \item Trích \textbf{$\ge$ 40 từ} (\textbf{$\ge$ 5 dòng}): tách đoạn thụt lề.
+        \item Trích nguồn cả khi diễn giải lại hay dùng bài cũ của mình.
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.42\textwidth}
+      \centering
+      \includegraphics[height=0.74\textheight,width=\linewidth,keepaspectratio]{assets/infographic_giai_phap.jpg}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% SLIDE 13
+\begin{frame}{\large 5.2. Quản Lý Dữ Liệu, Bình Duyệt \& Người Tham Gia NC}
+  \vspace{0.15em}
+  \begin{columns}[T]
+    \begin{column}{0.31\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} Quản lý dữ liệu}
+      \vspace{0.4em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.45em}
+        \item Thu thập trung thực, không tự ý xóa dữ liệu.
+        \item Rõ quyền sở hữu \& trách nhiệm lưu trữ.
+        \item Kiểm soát vòng đời (mã hóa, lưu an toàn).
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.31\textwidth}
+      {\normalsize\bfseries\color{accentblue} Bình duyệt đồng đẳng}
+      \vspace{0.4em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.45em}
+        \item Phản biện khách quan theo 8 tiêu chuẩn.
+        \item \textbf{Tính cẩn mật:} Ẩn danh hai chiều.
+        \item Tôn trọng sở hữu trí tuệ, tránh xung đột.
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.34\textwidth}
+      {\normalsize\bfseries\color{lightgreen} Người tham gia NC}
+      \vspace{0.4em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.45em}
+        \item \textbf{Informed Consent} đủ 3 yếu tố: \textit{Đủ thông tin -- Dễ hiểu -- Tự nguyện}.
+        \item \textbf{Ẩn danh} \& \textbf{Bảo mật} nhân dạng tuyệt đối.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+
+  \vspace{1.2em}
+  \notebox{softGray}{borderGray}{%
+    \textbf{\color{darkredhcmue}Xử lý vi phạm (\textit{Misconduct}):} 3 bước chuẩn --- Đối thoại bí mật $\rightarrow$ Thanh tra toàn diện $\rightarrow$ Chế tài (bảo vệ cả hai bên trước khi kết luận).%
+  }
+\end{frame}
+
+% SLIDE 14
+\begin{frame}{\large 5.3. Quy Định Trích Dẫn Tại HCMUE (Quyết định 1684)}
+  \vspace{-0.15em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{tikzpicture}
+        \node[rounded corners=4pt,fill=softGreen,draw=lightgreen,line width=0.8pt,inner xsep=8pt,inner ysep=7pt,text width=\dimexpr\linewidth-18pt\relax,align=left] {%
+          {\small\bfseries\color{lightgreen} Vị trí ĐƯỢC trích dẫn (Điều 5)}\\[0.35em]
+          {\footnotesize Đặt vấn đề $\cdot$ Tổng quan $\cdot$ Phương pháp $\cdot$ Bàn luận}
+        };
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{tikzpicture}
+        \node[rounded corners=4pt,fill=softRed,draw=darkredhcmue,line width=0.8pt,inner xsep=8pt,inner ysep=7pt,text width=\dimexpr\linewidth-18pt\relax,align=left] {%
+          {\small\bfseries\color{darkredhcmue} Vị trí KHÔNG dùng TLTK (Điều 5)}\\[0.35em]
+          {\footnotesize Giả thiết $\cdot$ Kết quả $\cdot$ Kết luận $\cdot$ Kiến nghị}
+        };
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+
+  \secrule
+
+  {\normalsize\bfseries\color{darkredhcmue} Quy tắc bắt buộc trong Khóa luận, Luận văn, Luận án}
+  \vspace{0.35em}
+  \begin{itemize}\small
+    \setlength{\itemsep}{0.38em}
+    \item \textbf{Khớp 2 chiều:} Trong bài $\leftrightarrow$ Danh mục TLTK; không trích bài chưa đọc.
+    \item Không ghi học hàm, học vị; hạn chế trích thứ cấp (\textit{``Trích theo...''}, không đưa gốc vào TLTK).
+    \item Trích trực tiếp \textbf{$\ge$ 5 dòng}: tách đoạn riêng, lùi trái \textbf{2 cm}, nhỏ hơn 1 cỡ chữ, \textbf{không ngoặc kép}.
+  \end{itemize}
+\end{frame}
+
+% SLIDE 15
+\begin{frame}{\large 5.4. Chuẩn Trích Dẫn IEEE vs. APA Tại HCMUE (Điều 9)}
+  \vspace{0.05em}
+  \small
+  {\setlength{\tabcolsep}{6pt}\renewcommand{\arraystretch}{1.45}%
+  \begin{tabularx}{\textwidth}{L{0.18\textwidth} Y Y}
+    \rowcolor{darkredhcmue}
+    \color{white}\textbf{Tiêu chí} &
+    \color{white}\textbf{Chuẩn IEEE} &
+    \color{white}\textbf{Chuẩn APA} \\
+    \textbf{Ngành áp dụng} & KHTN, Kỹ thuật, \textbf{CNTT / KHMT} & Khoa học giáo dục, Nhân văn, Xã hội \\
+    \rowcolor{softRed}
+    \textbf{Trong văn bản} & Đánh số ngoặc vuông: \texttt{[1]}, \mbox{\texttt{[1]-[5]}} & Tác giả -- Năm: \mbox{\texttt{(Nguyễn Văn A, 2020)}} \\
+    \textbf{Thứ tự TLTK} & Theo \textbf{thứ tự xuất hiện} trong bài & Theo \textbf{thứ tự ABC} họ tác giả \\
+    \bottomrule
+  \end{tabularx}}
+
+  \vspace{0.8em}
+  {\small\textbf{\color{accentblue}Ví dụ IEEE:}} {\small\textit{``...dự đoán tập trung trên EngageNet [1].''} $\rightarrow$ \texttt{[1]} M. Singh et al., ``Do I Have Your Attention...,'' \textit{ACM ICMI}, 2023.}\\[0.35em]
+  {\small\textbf{\color{lightgreen}Ví dụ APA:}} {\small\textit{``...bộ dữ liệu EngageNet (Singh et al., 2023).''} $\rightarrow$ Singh, M., Hoque, X., ... \& Dhall, A. (2023). \textit{ACM ICMI}.}
+\end{frame}
+
+% SLIDE 16
+\begin{frame}{\large 5.5. Kiểm Tra Trùng Lặp \& Chế Tài Tại HCMUE (QĐ 1684)}
+  \vspace{-0.15em}
+  \begin{columns}[c]
+    \begin{column}{0.56\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} Ngưỡng trùng lặp (Điều 11)}
+      \vspace{0.3em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.28em}
+        \item Hỗn hợp $\le$\,\textbf{20\%}: Đạt, được in nộp bảo vệ.
+        \item Hỗn hợp \textbf{> 20\%}: Đạo văn $\rightarrow$ buộc sửa \& quét lại.
+        \item \textbf{Tự đạo văn > 25\%}: Vi phạm.
+      \end{itemize}
+
+      \vspace{0.45em}
+      {\small\bfseries\color{darkredhcmue} Thang 5 màu Turnitin \& iThenticate (Điều 12)}\\[0.28em]
+      \begin{tikzpicture}[font=\scriptsize\bfseries]
+        \node[fill=accentblue, text=white, minimum width=1.42cm, minimum height=0.66cm, align=center, rounded corners=2pt] (t1) at (0,0) {0\%\\[-2pt]{\tiny Nghi né*}};
+        \node[fill=lightgreen, text=white, minimum width=1.42cm, minimum height=0.66cm, align=center, rounded corners=2pt, right=0.14cm of t1] (t2) {1--24\%\\[-2pt]{\tiny Xanh lá}};
+        \node[fill=warnAmber, text=white, minimum width=1.42cm, minimum height=0.66cm, align=center, rounded corners=2pt, right=0.14cm of t2] (t3) {25--49\%\\[-2pt]{\tiny Vàng}};
+        \node[fill=orange!85!red, text=white, minimum width=1.42cm, minimum height=0.66cm, align=center, rounded corners=2pt, right=0.14cm of t3] (t4) {50--74\%\\[-2pt]{\tiny Cam}};
+        \node[fill=darkredhcmue, text=white, minimum width=1.42cm, minimum height=0.66cm, align=center, rounded corners=2pt, right=0.14cm of t4] (t5) {75--100\%\\[-2pt]{\tiny Đỏ}};
+      \end{tikzpicture}
+
+      \vspace{0.45em}
+      {\small\bfseries\color{darkredhcmue} 7 mức kỷ luật (Điều 13):}
+      {\footnotesize Sửa $\rightarrow$ Cấm bảo vệ $\rightarrow$ Thu hồi bài $\rightarrow$ Đình chỉ $\rightarrow$ Buộc thôi học $\rightarrow$ Thu hồi bằng $\rightarrow$ Pháp luật.}
+    \end{column}
+
+    \begin{column}{0.41\textwidth}
+      \centering
+      \includegraphics[height=0.74\textheight,width=\linewidth,keepaspectratio]{assets/infographic_quy_trinh_hcmue.jpg}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% SLIDE 17
+\begin{frame}{\large 5.6. Lưu Ý Thời Đại AI Tạo Sinh \& Ngành Khoa Học Máy Tính}
+  \vspace{0.2em}
+  \begin{columns}[T]
+    \begin{column}{0.47\textwidth}
+      {\normalsize\bfseries\color{accentblue} 1. Dùng GenAI / LLM có trách nhiệm}
+      \vspace{0.5em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.55em}
+        \item \textbf{Không ghi AI làm đồng tác giả} (trái chuẩn ICMJE).
+        \item Kiểm tra lại mọi trích dẫn, tránh bịa bài (\textit{hallucination}).
+        \item Minh bạch phạm vi dùng AI (biên tập, gợi ý code).
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.49\textwidth}
+      {\normalsize\bfseries\color{darkredhcmue} 2. Đạo đức dữ liệu AI giáo dục}
+      \vspace{0.5em}
+      \begin{itemize}\small
+        \setlength{\itemsep}{0.55em}
+        \item Tuân thủ đúng giấy phép dữ liệu (\textit{data license}).
+        \item Có \textbf{Informed Consent / IRB} \& ẩn danh khuôn mặt người học.
+        \item Công bố trung thực thiên kiến (\textit{bias}) và độ bất định.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% SLIDE 21: VÍ DỤ PHẦN 4+5
+\begin{frame}{\large 5.7. Ví Dụ Thực Hành Đạo Đức NCKH Trên Bài Báo EngageNet}
+  \vspace{0.15em}
+  \begin{itemize}\small
+    \setlength{\itemsep}{0.52em}
+    \item \textbf{\color{darkredhcmue}Informed Consent (Mục 3.1):} Đã xin đồng thuận của 127 người học về phạm vi sử dụng video khuôn mặt.
+    \item \textbf{\color{darkredhcmue}Thành thật \& Cẩn thận (Mục 3.2 \& 6):} Công khai độ đồng thuận gán nhãn ($\kappa = 0.73\text{--}0.79$) và nêu thẳng hạn chế lệch lớp (48.57\% vs. 12.30\%).
+    \item \textbf{\color{darkredhcmue}Cởi mở \& Tái lập (Abstract):} Công khai mã nguồn \textit{baseline} và liên kết dữ liệu trên GitHub.
+    \item \textbf{\color{darkredhcmue}Lưu ý khi kế thừa (QĐ 1684 HCMUE):} Tuân thủ \textit{data license}, ẩn danh khuôn mặt khi trình bày và trích dẫn đúng chuẩn \textbf{IEEE} \texttt{[1]}.
+  \end{itemize}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 18: CHECKLIST 5 BƯỚC TRƯỚC KHI NỘP
+% ==============================================================================
+\begin{frame}{\large 5 Bước Tự Kiểm Tra Trước Khi Nộp Công Trình}
+  \vspace{0.2em}
+  \begin{enumerate}\normalsize
+    \setlength{\itemsep}{0.58em}
+    \item \textbf{\color{darkredhcmue}Đúng cấu trúc \& hình thức:} A4, Times New Roman 13--14, giãn 1.5, lề 3--3--3--2 cm.
+    \item \textbf{\color{darkredhcmue}Đúng vị trí TLTK:} Không trích ở Giả thiết, Kết quả, Kết luận, Kiến nghị.
+    \item \textbf{\color{darkredhcmue}Đúng chuẩn trích dẫn:} \textbf{IEEE} (CNTT/KHTN) hoặc \textbf{APA} (KHGD/XHNV), khớp 2 chiều.
+    \item \textbf{\color{darkredhcmue}Đảm bảo con người \& AI:} Đủ 3 điều kiện ICMJE, Informed Consent, minh bạch dùng AI.
+    \item \textbf{\color{darkredhcmue}Quét trùng lặp:} Turnitin/iThenticate $\le$\,\textbf{20\%} (tự đạo văn $\le$\,25\%) trước khi in cuốn.
+  \end{enumerate}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 19: CẢM ƠN
+% ==============================================================================
+\begin{frame}[plain]
+  \vfill
+  \begin{center}
+    {\Huge \textbf{\textcolor{darkredhcmue}{XIN TRÂN TRỌNG CẢM ƠN!}}}\\[0.8em]
+    {\normalsize \color{slateText} Rất mong nhận được ý kiến đóng góp và trao đổi của Quý Thầy \& các bạn.}\\[2.2em]
+    {\scriptsize \color{slateText} \textbf{\color{darkredhcmue}Nguồn chính:} Thông tư 23/2021/TT-BGDĐT $\cdot$ Quyết định 1684/QĐ-ĐHSP HCMUE (05/10/2021) $\cdot$ Học liệu Đạo đức trong NCKH HCMUE $\cdot$ ICMJE $\cdot$ AERA $\cdot$ Singh et al. (ACM ICMI 2023).}
+  \end{center}
+  \vfill
+\end{frame}
+
+\end{document}

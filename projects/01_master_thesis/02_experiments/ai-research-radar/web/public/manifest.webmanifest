@@ -1,0 +1,19 @@
+{
+  "name": "AI Research Radar",
+  "short_name": "AI Radar",
+  "description": "Cập nhật tin AI, Repo GitHub hot và Hội đồng Research chuyên sâu realtime",
+  "start_url": "/radar/",
+  "scope": "/radar/",
+  "display": "standalone",
+  "background_color": "#0b111e",
+  "theme_color": "#134e4a",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "/radar/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
