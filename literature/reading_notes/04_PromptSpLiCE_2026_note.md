@@ -41,17 +41,32 @@
   $$\mu = \frac{1}{M}\sum_{j=1}^{M} c_j, \qquad \tilde{c}_j = \frac{c_j - \mu}{\|c_j - \mu\|_2}, \qquad \tilde{z} = \frac{z - \mu}{\|z - \mu\|_2}$$
 - **Eq. (5) & (7) — Ước lượng hệ số khái niệm thưa không âm (Nonnegative Lasso) và tái tạo:**
   $$w^* = \arg\min_{w \ge 0}\;\frac{1}{2}\|\tilde{C}w - \tilde{z}\|_2^2 + \lambda\|w\|_1, \qquad z \approx \frac{\tilde{C}w^* + \mu}{\|\tilde{C}w^* + \mu\|_2}$$
-- **Eq. (13)–(14) — Độ nhạy gradient cục bộ trong tọa độ khái niệm (giải thích hình học sự trôi nghĩa):**
-  $$\frac{\partial \mathcal{L}}{\partial w_{ij}} = \frac{p_i - t_i}{\tau \|u_i\|_2}\, f^\top \big(I - z_i z_i^\top\big)\tilde{c}_j = \frac{p_i - t_i}{\tau \|u_i\|_2}\big(f^\top \tilde{c}_j - s_i z_i^\top \tilde{c}_j\big)$$
-  *(Nếu khái niệm $\tilde{c}_j$ gần song song với prompt gốc $z_i$ thì phép chiếu vuông góc $(I - z_i z_i^\top)\tilde{c}_j \approx 0$ nên ít đổi; ngược lại các từ nằm lệch hướng prompt nhưng trùng hướng ảnh $f$ có độ nhạy lớn nên bị kéo vọt lên!)*
+- **Eq. (13)–(14) — Độ nhạy gradient cục bộ trong tọa độ khái niệm (giải thích hình học vì sao càng kéo Accuracy tăng thì prompt càng trôi nghĩa):**
+  $$\frac{\partial \mathcal{L}}{\partial w_{ij}} = \frac{p_i - t_i}{\tau \|u_i\|_2}\, f^\top \underbrace{\big(I - z_i z_i^\top\big)}_{P_i}\tilde{c}_j = \frac{p_i - t_i}{\tau \|u_i\|_2}\langle P_i f,\; P_i \tilde{c}_j \rangle = \frac{p_i - t_i}{\tau \|u_i\|_2}\big(f^\top \tilde{c}_j - s_i z_i^\top \tilde{c}_j\big)$$
+  - **Đọc Hình 1:** Mũi tên xanh dương $z_i$ là prompt gốc (độ dài chuẩn hóa $= 1$), xanh lá $f$ là đặc trưng ảnh (cần xoay $z_i$ về sát $f$ để tăng Accuracy), đỏ $\tilde{c}_a, \tilde{c}_b$ là từ khái niệm, $P_i = I - z_i z_i^\top$ là phép chiếu vuông góc chỉ giữ lại **thành phần tạo lực xoay**.
+  - **Hàng trên (`LITTLE CHANGE`):** Từ đúng nghĩa gốc $\tilde{c}_a \approx z_i \Rightarrow P_i \tilde{c}_a \approx 0$ (không tạo lực xoay về phía $f$) $\Rightarrow$ gradient $\approx 0$, cột $c_1, c_2, c_3$ hầu như không đổi.
+  - **Hàng dưới (`LARGE CHANGE`):** Từ lệch khỏi prompt gốc nhưng hướng về phía ảnh ($P_i \tilde{c}_b \parallel P_i f$) $\Rightarrow$ tạo lực xoay cực lớn, gradient $|\partial\mathcal{L}/\partial w_{ib}|$ lớn làm $c_3$ vọt lên áp đảo.
+  - **Suy ra trực tiếp:** Prompt gốc $z_i$ càng lệch xa ảnh $f$, muốn **kéo Accuracy tăng** thì CoOp càng phải bơm trọng số mạnh vào các từ **khác nghĩa gốc nhưng thuận chiều ảnh $f$** (như `baseman`, `defend` trên EuroSAT) $\Rightarrow$ **càng kéo Accuracy tăng thì prompt càng trôi nghĩa xa khỏi ngôn ngữ tự nhiên**.
 - **Eq. (16) — Độ phân kỳ Jensen–Shannon đo độ trôi hồ sơ khái niệm:**
   $$\text{JS}(P \| Q) = \frac{1}{2}\text{KL}(P \| M) + \frac{1}{2}\text{KL}(Q \| M), \qquad M = \frac{1}{2}(P + Q)$$
 
 ---
 
-## 4. Ý nghĩa cho Luận văn & Giới hạn của Bài báo
-- **Bằng chứng đanh thép nhất để BỎ `CoOp`:** Chứng minh trực tiếp bằng số liệu trên 11 tập dữ liệu rằng tối ưu soft prompt kiểu `CoOp` phá vỡ hoàn toàn tính diễn giải ngôn ngữ (`1.6/10` khái niệm sống sót).
-- **Giới hạn tự thừa nhận của tác giả:** Ở $\lambda = 0.01$ để đạt cosine tái tạo `0.98`, mỗi prompt cần tới **~450 hệ số khác 0** (vẫn quá dài cho giải thích ngắn gọn); và từ điển `LAION-400M` chứa nhiều từ sai chính tả/nhiễu, thiếu từ chuyên ngành.
+## 4. Cách Tác giả Chứng minh Độ Tin cậy, Phản biện Lỗ hổng & Ý nghĩa cho Luận văn
+
+![PromptSpLiCE Fig. 3 Độ trung thực tái tạo & Fig. 7 Tương quan JS Divergence vs Accuracy Gain](./figures/steps/p2_s3_fidelity_js_acc.png)
+
+- **Bản chất đúng của bài báo:** `PromptSpLiCE` **không phải phương pháp huấn luyện mới để đánh bại Accuracy của CoOp**, mà là một **công cụ chẩn đoán hậu kiểm (post-hoc analysis tool)** đặt bên ngoài mô hình CoOp đã huấn luyện xong. Lợi thế so với `SAE / PatchSAE` là dùng chung 1 từ điển tiếng Anh cố định (`10.000` từ) cho cả trước và sau huấn luyện nên đọc thẳng được mặt chữ thay vì phải tốn thêm bước đặt tên cho chiều ẩn.
+- **4 thực nghiệm chứng minh công cụ soi đáng tin (Section 4.2–4.4):**
+  1. **Độ trung thực tái tạo (Fig. 3):** Quét $\lambda \in \{0.5, 0.4, 0.3, 0.2, 0.1, 0.05, 0.01\}$ trên 11 tập; tại $\lambda = 0.01$, chỉ cần ~`450 / 10.000` từ đã đạt **Cosine Similarity = `0.98`** (cả trước và sau học CoOp).
+  2. **Thống kê định lượng trên diện rộng 11 benchmark (Table 1):** Khẳng định sự trôi nghĩa xảy ra có hệ thống (`1.6/10` giữ Top-10, `6.8` rơi dưới hạng 100, `6.8` từ lạ vọt lên Top-10).
+  3. **Đối chiếu định tính từng lớp trên cả 11 tập (Fig. 4–6 & Appendix B):** Vẽ scatter plot trọng số `CLIP` vs `CoOp` cho từng lớp đại diện để chỉ đích danh từ giữ hạng, từ tụt hạng và từ vô nghĩa nhảy lên.
+  4. **Liên hệ định lượng với Accuracy Gain (Fig. 7):** Tương quan thuận giữa JS divergence và độ tăng Accuracy ($r = 0.64, p = 0.035$), khớp với giải thích hình học ở Hình 1.
+- **Phản biện lỗ hổng (những gì tác giả CHƯA chứng minh được):**
+  - Không có bảng so sánh trực tiếp (benchmark comparison) với `PatchSAE` hay `nearest-word lookup`.
+  - **Không có kiểm thử can thiệp (intervention test):** Chính tác giả thừa nhận tại $\lambda = 0.01$ cần tới **~450 hệ số khác 0** mới đạt cosine `0.98` (quá dài cho giải thích ngắn gọn), còn **Top-10 từ hiển thị** chưa được kiểm chứng xem có đủ bảo toàn dự đoán của mô hình hay không.
+  - **Phạm vi thực nghiệm hẹp:** Mới chạy trên **1 cấu hình duy nhất** (`CLIP ResNet-50 + CoOp 16-shot`), chưa thử ViT hay CoCoOp/MaPLe; từ điển `LAION-400M` nhiều từ nhiễu/sai chính tả; và $r = 0.64$ trên `n = 11` điểm bị kéo mạnh bởi điểm cực trị `EuroSAT` (`+60.3%` accuracy).
+- **Ý nghĩa cho Luận văn:** Cung cấp bằng chứng hình học + số liệu đanh thép trên 11 tập dữ liệu để **BỎ soft prompt kiểu `CoOp`** nếu bài toán yêu cầu tính diễn giải ngôn ngữ.
 
 ---
 
