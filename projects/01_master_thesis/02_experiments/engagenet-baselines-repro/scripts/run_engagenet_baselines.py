@@ -191,8 +191,6 @@ def load_openface_split(
             of_dir.iterdir(),
             desc=f"Quét OpenFace {split}",
             mininterval=0.5,
-            dynamic_ncols=False,
-            ncols=100,
         )
         if p.is_file() and p.suffix.lower() == ".csv"
     }
@@ -219,8 +217,6 @@ def load_openface_split(
         total=len(df_raw),
         desc=f"Nạp OpenFace {split}",
         mininterval=0.5,
-        dynamic_ncols=False,
-        ncols=100,
     ):
         if pd.isna(row[clip_col]) or pd.isna(row[label_col]):
             stats["skipped_non_4class"] += 1
@@ -713,8 +709,6 @@ def train_and_eval_run(
         range(1, n_epochs + 1),
         desc=run_name,
         mininterval=0.5,
-        dynamic_ncols=False,
-        ncols=100,
         leave=True,
     )
     for epoch in epoch_bar:
@@ -970,8 +964,6 @@ def run_baseline_suite(
         jobs,
         desc="Tổng tiến trình Suite",
         mininterval=0.5,
-        dynamic_ncols=False,
-        ncols=100,
     )
 
     for stream, arch, feat in suite_bar:

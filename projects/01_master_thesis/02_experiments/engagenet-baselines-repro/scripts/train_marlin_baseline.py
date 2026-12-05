@@ -239,8 +239,6 @@ def load_marlin_split(
             mdir.iterdir(),
             desc=f"Quét MARLIN {split}",
             mininterval=0.5,
-            dynamic_ncols=False,
-            ncols=100,
         )
         if p.is_file() and p.suffix == ".pt"
     }
@@ -264,8 +262,6 @@ def load_marlin_split(
         total=len(df_raw),
         desc=f"Nạp tensor {split}",
         mininterval=0.5,
-        dynamic_ncols=False,
-        ncols=100,
     ):
         if pd.isna(row[clip_col]) or pd.isna(row[label_col]):
             stats["skipped_non_4class"] += 1
@@ -850,8 +846,6 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         range(1, args.epochs + 1),
         desc=f"Train {args.arch}",
         mininterval=0.5,
-        dynamic_ncols=False,
-        ncols=100,
     )
     for epoch in epoch_bar:
         model.train()

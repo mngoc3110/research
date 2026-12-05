@@ -164,8 +164,6 @@ def extract_openface_features(
             total=len(videos),
             desc=f"OpenFace {sp}",
             mininterval=0.5,
-            dynamic_ncols=False,
-            ncols=100,
         )
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
             futs = [ex.submit(_run_one_video, bin_path, vp, out_dir, timeout_sec) for vp in videos]
