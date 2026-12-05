@@ -265,6 +265,7 @@ def train_one_run(
         n_steps = 0
 
         pbar = tqdm(dl_train, desc=f"{run_name} | Ep {epoch:02d}/{epochs}", leave=False)
+        opt_applied = False
         for step, (frames, targets) in enumerate(pbar, start=1):
             frames = frames.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
@@ -278,13 +279,19 @@ def train_one_run(
             n_steps += 1
 
             if step % grad_accum == 0 or step == len(dl_train):
+                prev_scale = scaler.get_scale()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 scaler.step(optimizer)
                 scaler.update()
+                if scaler.get_scale() >= prev_scale:
+                    opt_applied = True
                 optimizer.zero_grad(set_to_none=True)
 
             pbar.set_postfix(loss=f"{running_loss / n_steps:.4f}")
 
-        scheduler.step()
+        if opt_applied:
+            scheduler.step()
         val_metrics = evaluate(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}")
         ep_row = {
             "epoch": epoch,

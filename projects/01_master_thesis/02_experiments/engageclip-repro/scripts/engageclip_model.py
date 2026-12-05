@@ -172,6 +172,7 @@ class EngageCLIP(nn.Module):
             clip_model, _, _ = open_clip.create_model_and_transforms(
                 cfg.backbone,
                 pretrained=cfg.pretrained,
+                force_quick_gelu=(cfg.pretrained == "openai"),
             )
             tokenizer = open_clip.get_tokenizer(cfg.backbone)
 
