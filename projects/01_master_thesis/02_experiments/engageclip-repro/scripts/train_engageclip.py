@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import pandas as pd
 import torch
@@ -144,8 +145,17 @@ class EngageFaceDataset(Dataset):
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
         clip_id, label_id, view_key = self.samples[idx]
-        with np.load(self.faces_dir / f"{clip_id}.npz") as data:
-            arr = data[view_key] if view_key in data else data["view_0"]  # (T, H, W, 3) uint8
+        with np.load(self.faces_dir / f"{clip_id}.npz", allow_pickle=True) as data:
+            jpg_key = f"{view_key}_jpg"
+            if jpg_key in data or "view_0_jpg" in data:
+                blobs = data[jpg_key] if jpg_key in data else data["view_0_jpg"]
+                frames = [
+                    cv2.cvtColor(cv2.imdecode(np.frombuffer(b, dtype=np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+                    for b in blobs
+                ]
+                arr = np.stack(frames, axis=0)
+            else:
+                arr = data[view_key] if view_key in data else data["view_0"]  # (T, H, W, 3) uint8
         # Chuyển sang (T, 3, H, W) uint8 để torchvision.transforms.v2 xử lý đồng bộ cả chuỗi
         vid = torch.from_numpy(np.ascontiguousarray(arr)).permute(0, 3, 1, 2)
         vid = self.transform(vid)

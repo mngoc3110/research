@@ -21,7 +21,8 @@ Thư mục này chỉ tái hiện **nguyên bản mô hình EngageCLIP** (chưa 
 
 ### Cell 1 — Cài thư viện & kéo code
 ```python
-!pip install open_clip_torch facenet-pytorch openpyxl
+!pip install open_clip_torch openpyxl
+!pip install --no-deps facenet-pytorch
 
 from pathlib import Path
 REPO_DIR = Path("/kaggle/working/research")
