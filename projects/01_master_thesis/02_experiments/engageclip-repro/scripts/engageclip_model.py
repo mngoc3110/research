@@ -144,8 +144,8 @@ class FrozenTextPromptEncoder(nn.Module):
         x = torch.cat([self.token_prefix, ctx, self.token_suffix], dim=1)  # (K, 77, ctx_dim)
         x = x + self.positional_embedding.to(x.dtype)
 
-        # open_clip transformer hỗ trợ batch_first hoặc NLD tùy phiên bản
-        batch_first = bool(getattr(self.transformer, "batch_first", False))
+        # open_clip >= 2.26 (gồm 4.x) mặc định batch_first=True (NLD); chỉ bản cũ mới đặt rõ batch_first=False
+        batch_first = bool(getattr(self.transformer, "batch_first", True))
         if not batch_first:
             x = x.permute(1, 0, 2)  # NLD -> LND
         x = self.transformer(x, attn_mask=self.attn_mask.to(x.device))
@@ -197,7 +197,7 @@ class EngageCLIP(nn.Module):
                 batch_first=True,
                 norm_first=True,
             )
-            self.temporal_head = nn.TransformerEncoder(enc_layer, num_layers=1)
+            self.temporal_head = nn.TransformerEncoder(enc_layer, num_layers=1, enable_nested_tensor=False)
         else:
             self.cta_blocks = None
             self.temporal_pos_embed = None
@@ -241,7 +241,7 @@ class EngageCLIP(nn.Module):
 
     def _run_resblock_attn(self, block: nn.Module, x_nld: torch.Tensor) -> torch.Tensor:
         """Apply CLIP ResidualAttentionBlock's pretrained self-attention safely across open_clip versions."""
-        batch_first = bool(getattr(self.visual.transformer, "batch_first", False))
+        batch_first = bool(getattr(self.visual.transformer, "batch_first", True))
         x_in = x_nld if batch_first else x_nld.permute(1, 0, 2)
         x_ln = block.ln_1(x_in)
         attn_out = block.attention(x_ln)
@@ -251,7 +251,7 @@ class EngageCLIP(nn.Module):
         return out if batch_first else out.permute(1, 0, 2)
 
     def _run_resblock_mlp(self, block: nn.Module, x_nld: torch.Tensor) -> torch.Tensor:
-        batch_first = bool(getattr(self.visual.transformer, "batch_first", False))
+        batch_first = bool(getattr(self.visual.transformer, "batch_first", True))
         x_in = x_nld if batch_first else x_nld.permute(1, 0, 2)
         mlp_out = block.mlp(block.ln_2(x_in))
         if hasattr(block, "ls_2"):
