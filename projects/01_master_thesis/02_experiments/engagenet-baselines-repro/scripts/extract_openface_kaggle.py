@@ -20,6 +20,7 @@ import argparse
 import re
 import shutil
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -90,33 +91,59 @@ def _run_one_video(
     video_path: Path,
     out_dir: Path,
     timeout_sec: int,
+    cap_fps: float,
+    ffmpeg_bin: str | None,
 ) -> tuple[str, str, float | None]:
     high_fps = _probe_high_fps(video_path)
     out_csv = out_dir / f"{video_path.stem}.csv"
     if out_csv.is_file() and out_csv.stat().st_size > 0:
         return "skipped", video_path.name, high_fps
 
-    cmd = [
-        str(bin_path),
-        "-f",
-        str(video_path),
-        "-out_dir",
-        str(out_dir),
-        "-gaze",
-        "-pose",
-        "-aus",
-        "-quiet",
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-        if res.returncode == 0 and out_csv.is_file() and out_csv.stat().st_size > 0:
-            details_txt = out_dir / f"{video_path.stem}_of_details.txt"
-            if details_txt.is_file():
-                details_txt.unlink()
-            return "ok", video_path.name, high_fps
-        return "failed", f"{video_path.name}: rc={res.returncode} {res.stderr.strip()[:120]}", high_fps
-    except Exception as exc:
-        return "failed", f"{video_path.name}: {type(exc).__name__}: {exc}", high_fps
+    def _invoke(src_video: Path) -> tuple[str, str, float | None]:
+        cmd = [
+            str(bin_path),
+            "-f",
+            str(src_video),
+            "-out_dir",
+            str(out_dir),
+            "-gaze",
+            "-pose",
+            "-aus",
+            "-quiet",
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+            if res.returncode == 0 and out_csv.is_file() and out_csv.stat().st_size > 0:
+                details_txt = out_dir / f"{video_path.stem}_of_details.txt"
+                if details_txt.is_file():
+                    details_txt.unlink()
+                return "ok", video_path.name, high_fps
+            return "failed", f"{video_path.name}: rc={res.returncode} {res.stderr.strip()[:120]}", high_fps
+        except Exception as exc:
+            return "failed", f"{video_path.name}: {type(exc).__name__}: {exc}", high_fps
+
+    # Tránh kẹt timeout trên các clip hỏng header WebRTC 1000 fps (~10,000 frame) bằng chuẩn hóa về cap_fps
+    if high_fps is not None and cap_fps > 0 and ffmpeg_bin is not None:
+        with tempfile.TemporaryDirectory(prefix="of_capfps_") as tmp_dir:
+            tmp_mp4 = Path(tmp_dir) / video_path.name
+            ff_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(video_path),
+                "-vf",
+                f"fps={cap_fps}",
+                "-an",
+                str(tmp_mp4),
+            ]
+            try:
+                ff_res = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=min(timeout_sec, 120))
+                if ff_res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size > 0:
+                    return _invoke(tmp_mp4)
+            except Exception:
+                pass
+
+    return _invoke(video_path)
 
 
 def extract_openface_features(
@@ -126,9 +153,13 @@ def extract_openface_features(
     openface_bin: Path | None = None,
     workers: int = 2,
     timeout_sec: int = 180,
+    cap_fps: float = 30.0,
+    start_idx: int = 0,
+    max_videos: int = 0,
 ) -> dict[str, Any]:
     """Run OpenFace 2.0 `FeatureExtraction` on valid 4-class EngageNet clips with resume support."""
     bin_path = resolve_openface_binary(openface_bin)
+    ffmpeg_bin = shutil.which("ffmpeg")
     target_splits = list(SPLIT_VIDEO_DIRS.keys()) if split == "All" else [split]
     summary: dict[str, Any] = {}
 
@@ -156,6 +187,11 @@ def extract_openface_features(
             if vp.is_file():
                 videos.append(vp)
 
+        videos.sort(key=lambda p: p.name)
+        if start_idx > 0 or max_videos > 0:
+            end_idx = (start_idx + max_videos) if max_videos > 0 else len(videos)
+            videos = videos[start_idx:end_idx]
+
         counts = {"ok": 0, "skipped": 0, "failed": 0, "high_fps_clips": 0}
         errors: list[str] = []
         high_fps_notes: list[str] = []
@@ -166,7 +202,10 @@ def extract_openface_features(
             mininterval=0.5,
         )
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            futs = [ex.submit(_run_one_video, bin_path, vp, out_dir, timeout_sec) for vp in videos]
+            futs = [
+                ex.submit(_run_one_video, bin_path, vp, out_dir, timeout_sec, cap_fps, ffmpeg_bin)
+                for vp in videos
+            ]
             for fut in as_completed(futs):
                 status, msg, high_fps = fut.result()
                 counts[status] += 1
@@ -198,6 +237,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--openface-bin", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--timeout-sec", type=int, default=180)
+    ap.add_argument(
+        "--cap-fps",
+        type=float,
+        default=30.0,
+        help="Chuẩn hóa clip bị lỗi header >60 fps (vd 1000 fps) về tốc độ này qua ffmpeg trước khi chạy OpenFace (0 = tắt)",
+    )
+    ap.add_argument("--start-idx", type=int, default=0, help="Vị trí clip bắt đầu (chia shard qua nhiều phiên)")
+    ap.add_argument("--max-videos", type=int, default=0, help="Số clip tối đa mỗi split (0 = tất cả)")
     args, _unknown = ap.parse_known_args(argv)
     return args
 
@@ -211,6 +258,9 @@ def main(argv: list[str] | None = None) -> None:
         openface_bin=args.openface_bin,
         workers=args.workers,
         timeout_sec=args.timeout_sec,
+        cap_fps=args.cap_fps,
+        start_idx=args.start_idx,
+        max_videos=args.max_videos,
     )
 
 
