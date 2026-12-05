@@ -99,5 +99,32 @@ python scripts/train_marlin_baseline.py \
   --arch paper_4block \
   --use-class-weight \
   --select-metric val_macro_f1 \
+  --cache-path /kaggle/working/cache/marlin_L9_uniform.pt \
   --epochs 100 --patience 25 --batch-size 32 --lr 1e-4
 ```
+
+### Bước C — Chạy Trọn Bộ Thực nghiệm EngageNet (Table 2–5) với thanh tiến trình ngang 1 dòng
+
+Để tránh bị Kaggle in dọc hàng trăm dòng khi chạy `!python`, nên gọi trực tiếp qua **Python `import` ngay trong 1 cell Notebook** (hiển thị widget thanh tiến trình ngang gọn 1 dòng và tự dùng cache):
+
+```python
+import sys
+EXP_DIR = "/kaggle/working/research/projects/01_master_thesis/02_experiments/engagenet-baselines-repro"
+if EXP_DIR not in sys.path:
+    sys.path.insert(0, EXP_DIR)
+
+from scripts.run_engagenet_baselines import run_baseline_suite
+
+# 1) Chạy ngay cả 5 kiến trúc trên MARLIN (LSTM, CNN-LSTM, TCN, Transformer 1-block, Transformer 4-block)
+df_marlin = run_baseline_suite(
+    data_root="/kaggle/input/datasets/mngochocsupham/emotiw-2023-engagenet/EmotiW_2023_EngageNet",
+    out_dir="/kaggle/working/engagenet_baselines_suite",
+    cache_dir="/kaggle/working/cache",
+    suite="marlin",  # Đổi thành "all" và truyền openface_root=... nếu đã có CSV OpenFace 2.0
+    epochs=100,
+    patience=25,
+)
+```
+
+*(Nếu muốn chạy tiếp **Table 3, Table 4 (18 tổ hợp OpenFace `G/HP/AU`)** và **Table 5 (`Transformer Fusion`)**: trích trước CSV bằng `scripts/extract_openface_kaggle.py` — hoặc mount bộ CSV OpenFace từ Kaggle Input — rồi truyền `openface_root="/duong/dan/openface_features"`, `suite="all"`, `include_trainval=True`.)*
+

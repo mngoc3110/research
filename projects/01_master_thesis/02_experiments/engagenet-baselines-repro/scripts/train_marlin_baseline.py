@@ -235,7 +235,13 @@ def load_marlin_split(
         raise FileNotFoundError(f"Không tìm thấy thư mục MARLIN: {mdir}")
     marlin_map = {
         p.name: p
-        for p in tqdm(mdir.iterdir(), desc=f"Quét file MARLIN {split}")
+        for p in tqdm(
+            mdir.iterdir(),
+            desc=f"Quét MARLIN {split}",
+            mininterval=0.5,
+            dynamic_ncols=False,
+            ncols=100,
+        )
         if p.is_file() and p.suffix == ".pt"
     }
 
@@ -253,7 +259,14 @@ def load_marlin_split(
     ys: list[int] = []
     meta_rows: list[dict[str, Any]] = []
 
-    for _, row in tqdm(df_raw.iterrows(), total=len(df_raw), desc=f"Nạp tensor {split}"):
+    for _, row in tqdm(
+        df_raw.iterrows(),
+        total=len(df_raw),
+        desc=f"Nạp tensor {split}",
+        mininterval=0.5,
+        dynamic_ncols=False,
+        ncols=100,
+    ):
         if pd.isna(row[clip_col]) or pd.isna(row[label_col]):
             stats["skipped_non_4class"] += 1
             continue
@@ -671,10 +684,89 @@ def format_metric_summary(name: str, m: dict[str, Any]) -> str:
     )
 
 
-def main() -> None:
+def load_or_cache_marlin_splits(
+    data_root: Path,
+    max_len: int,
+    sample_mode: str,
+    cache_path: Path | None = None,
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame, dict[str, int]]]:
+    """Load pre-resampled MARLIN Train/Validation/Test splits with optional disk cache."""
+    if cache_path is not None and cache_path.is_file():
+        try:
+            try:
+                cached = torch.load(cache_path, map_location="cpu", weights_only=False)
+            except TypeError:
+                cached = torch.load(cache_path, map_location="cpu")
+            if (
+                isinstance(cached, dict)
+                and cached.get("max_len") == max_len
+                and cached.get("sample_mode") == sample_mode
+                and all(s in cached.get("splits", {}) for s in ("Train", "Validation", "Test"))
+            ):
+                print(f"Đã nạp nhanh MARLIN từ cache: {cache_path}")
+                out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame, dict[str, int]]] = {}
+                for s in ("Train", "Validation", "Test"):
+                    sp = cached["splits"][s]
+                    out[s] = (
+                        sp["x"].numpy(),
+                        sp["mask"].numpy(),
+                        sp["y"].numpy(),
+                        pd.DataFrame(sp["meta"]),
+                        dict(sp["stats"]),
+                    )
+                return out
+            print(f"[warn] Cache {cache_path} không khớp cấu hình (max_len={max_len}, mode={sample_mode}), đang đọc lại...")
+        except Exception as exc:
+            print(f"[warn] Không đọc được cache {cache_path} ({type(exc).__name__}), đang đọc lại từ đĩa...")
+
+    x_tr, m_tr, y_tr, meta_tr, stats_tr = load_marlin_split(data_root, "Train", max_len, sample_mode)
+    in_dim = int(x_tr.shape[-1])
+    x_va, m_va, y_va, meta_va, stats_va = load_marlin_split(
+        data_root, "Validation", max_len, sample_mode, expected_dim=in_dim
+    )
+    x_te, m_te, y_te, meta_te, stats_te = load_marlin_split(
+        data_root, "Test", max_len, sample_mode, expected_dim=in_dim
+    )
+
+    loaded = {
+        "Train": (x_tr, m_tr, y_tr, meta_tr, stats_tr),
+        "Validation": (x_va, m_va, y_va, meta_va, stats_va),
+        "Test": (x_te, m_te, y_te, meta_te, stats_te),
+    }
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "max_len": max_len,
+            "sample_mode": sample_mode,
+            "splits": {
+                s: {
+                    "x": torch.from_numpy(x),
+                    "mask": torch.from_numpy(m),
+                    "y": torch.from_numpy(y),
+                    "meta": meta_df.to_dict(orient="list"),
+                    "stats": st,
+                }
+                for s, (x, m, y, meta_df, st) in loaded.items()
+            },
+        }
+        torch.save(payload, cache_path)
+        print(f"Đã lưu cache MARLIN tại: {cache_path}")
+
+    return loaded
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI or programmatic arguments for MARLIN baseline training."""
     ap = argparse.ArgumentParser(description="Huấn luyện PyTorch MARLIN + Transformer trên EngageNet")
     ap.add_argument("--data-root", type=Path, default=DEFAULT_KAGGLE_ROOT)
     ap.add_argument("--out-dir", type=Path, default=default_out_dir())
+    ap.add_argument(
+        "--cache-path",
+        type=Path,
+        default=None,
+        help="File .pt lưu cache tensor Train/Val/Test đã lấy mẫu để chạy lại trong ~2 giây",
+    )
     ap.add_argument("--arch", choices=("repo_exact", "paper_4block"), default="repo_exact")
     ap.add_argument("--max-len", type=int, default=9)
     ap.add_argument("--sample-mode", choices=("uniform", "repo_hop"), default="uniform")
@@ -694,24 +786,28 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--seed", type=int, default=42)
-    args, _unknown = ap.parse_known_args()
+    args, _unknown = ap.parse_known_args(argv)
+    return args
 
+
+def run_training(args: argparse.Namespace) -> dict[str, Any]:
+    """Execute strict Train -> Validation -> Test MARLIN training and return summary metrics."""
     set_seed(args.seed)
     device = get_device()
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"Thiết bị: {device} | Kiến trúc: {args.arch} | Out: {out_dir.resolve()}")
 
-    x_tr, m_tr, y_tr, meta_tr, stats_tr = load_marlin_split(
-        args.data_root, "Train", args.max_len, args.sample_mode
+    splits = load_or_cache_marlin_splits(
+        data_root=args.data_root,
+        max_len=args.max_len,
+        sample_mode=args.sample_mode,
+        cache_path=args.cache_path,
     )
+    x_tr, m_tr, y_tr, meta_tr, stats_tr = splits["Train"]
+    x_va, m_va, y_va, meta_va, stats_va = splits["Validation"]
+    x_te, m_te, y_te, meta_te, stats_te = splits["Test"]
     in_dim = int(x_tr.shape[-1])
-    x_va, m_va, y_va, meta_va, stats_va = load_marlin_split(
-        args.data_root, "Validation", args.max_len, args.sample_mode, expected_dim=in_dim
-    )
-    x_te, m_te, y_te, meta_te, stats_te = load_marlin_split(
-        args.data_root, "Test", args.max_len, args.sample_mode, expected_dim=in_dim
-    )
 
     print("Thống kê nạp dữ liệu:")
     for s_name, st in (("Train", stats_tr), ("Validation", stats_va), ("Test", stats_te)):
@@ -750,14 +846,20 @@ def main() -> None:
     history: list[dict[str, Any]] = []
     ckpt_path = out_dir / "best_model.pt"
 
-    epoch_bar = tqdm(range(1, args.epochs + 1), desc=f"Huấn luyện MARLIN ({args.arch})")
+    epoch_bar = tqdm(
+        range(1, args.epochs + 1),
+        desc=f"Train {args.arch}",
+        mininterval=0.5,
+        dynamic_ncols=False,
+        ncols=100,
+    )
     for epoch in epoch_bar:
         model.train()
         running_loss = 0.0
+        running_correct = 0
         seen = 0
 
-        batch_bar = tqdm(train_loader, desc=f"Epoch {epoch}/{args.epochs}", leave=False)
-        for xb, mb, yb in batch_bar:
+        for xb, mb, yb in train_loader:
             xb, mb, yb = xb.to(device), mb.to(device), yb.to(device)
             optimizer.zero_grad(set_to_none=True)
             logits = model(xb, mb)
@@ -768,10 +870,11 @@ def main() -> None:
 
             bs = int(yb.size(0))
             running_loss += float(loss.item()) * bs
+            running_correct += int((logits.argmax(dim=-1) == yb).sum().item())
             seen += bs
-            batch_bar.set_postfix(batch_loss=f"{loss.item():.4f}")
 
         train_loss = running_loss / max(seen, 1)
+        train_acc = 100.0 * running_correct / max(seen, 1)
         y_va_true, probs_va, val_loss = predict_probs(model, val_loader, device)
         val_m = compute_metrics(y_va_true, probs_va)
 
@@ -786,6 +889,7 @@ def main() -> None:
             {
                 "epoch": epoch,
                 "train_loss": train_loss,
+                "train_acc": train_acc,
                 "val_loss": val_loss,
                 "val_acc": val_m["accuracy"],
                 "val_macro_f1": val_m["macro_f1"],
@@ -817,14 +921,15 @@ def main() -> None:
 
         epoch_bar.set_postfix(
             loss=f"{train_loss:.3f}",
+            tr_acc=f"{train_acc:.1f}%",
             val_acc=f"{val_m['accuracy']:.2f}%",
             val_f1=f"{val_m['macro_f1']:.3f}",
-            val_qwk=f"{val_m['qwk']:.3f}",
-            best=f"{best_score:.3f}@{best_epoch}",
+            best=f"{best_score:.2f}@{best_epoch}",
+            refresh=False,
         )
 
         if epochs_no_improve >= args.patience:
-            print(f"\nDừng sớm tại epoch {epoch} (không cải thiện sau {args.patience} epoch).")
+            tqdm.write(f"Dừng sớm tại epoch {epoch} (không cải thiện sau {args.patience} epoch).")
             break
 
     # Đánh giá cuối cùng trên best checkpoint (Validation & Test tách bạch)
@@ -871,6 +976,11 @@ def main() -> None:
     }
     (out_dir / "metrics.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"Đã lưu checkpoint, metrics.json, CSV dự đoán và biểu đồ tại: {out_dir.resolve()}")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> None:
+    run_training(parse_args(argv))
 
 
 if __name__ == "__main__":
