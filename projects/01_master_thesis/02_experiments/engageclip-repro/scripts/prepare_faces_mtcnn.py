@@ -376,7 +376,20 @@ def run_prepare_faces(
 
     df_master = build_master_manifest(data_root)
     if max_clips > 0:
-        df_master = df_master.head(max_clips).reset_index(drop=True)
+        # Lấy mẫu cân bằng theo cả 3 split (Train/Val/Test) & >= 5 người để smoke test chạy thông cả 2 giao thức
+        parts = []
+        per_split = max(4, max_clips // 3)
+        for sp in ("Train", "Validation", "Test"):
+            sub = df_master[df_master["official_split"] == sp]
+            if len(sub) > 0:
+                # Ưu tiên lấy đa dạng người học trước
+                chosen = sub.groupby("subject_id", group_keys=False).head(max(1, per_split // max(sub["subject_id"].nunique(), 1)))
+                if len(chosen) < per_split:
+                    chosen = sub.head(per_split)
+                else:
+                    chosen = chosen.head(per_split)
+                parts.append(chosen)
+        df_master = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["clip_id"]).reset_index(drop=True)
 
     official_csv, cv5_csv = generate_splits(df_master, splits_dir, seed=seed)
     print(f"[Manifest] Tổng số clip hợp lệ: {len(df_master)} | Số người học: {df_master['subject_id'].nunique()}")

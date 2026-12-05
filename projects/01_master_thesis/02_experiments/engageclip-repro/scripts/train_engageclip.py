@@ -208,7 +208,14 @@ def train_one_run(
     ds_val = EngageFaceDataset(df_val, faces_dir, is_train=False, dual_train_views=False)
     ds_test = EngageFaceDataset(df_test, faces_dir, is_train=False, dual_train_views=False)
 
-    dl_train = DataLoader(ds_train, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, drop_last=True)
+    dl_train = DataLoader(
+        ds_train,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=len(ds_train) >= batch_size,
+    )
     dl_val = DataLoader(ds_val, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
     dl_test = DataLoader(ds_test, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
 
