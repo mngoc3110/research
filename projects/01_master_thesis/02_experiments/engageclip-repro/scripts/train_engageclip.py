@@ -178,6 +178,12 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, use_amp
     return compute_all_metrics(logits_np, targets_np)
 
 
+def _trainable_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Chỉ lưu các tham số khả huấn (bỏ text encoder đóng băng) để giảm dung lượng checkpoint."""
+    trainable_keys = {k for k, p in model.named_parameters() if p.requires_grad}
+    return {k: v.detach().cpu() for k, v in model.state_dict().items() if k in trainable_keys}
+
+
 def train_one_run(
     run_name: str,
     df_train: pd.DataFrame,
@@ -199,6 +205,7 @@ def train_one_run(
     dual_train_views: bool = True,
     num_workers: int = 2,
     resume: bool = True,
+    keep_best_ckpt: bool = False,
 ) -> dict[str, Any]:
     set_seed(seed)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -246,7 +253,7 @@ def train_one_run(
 
     if resume and last_ckpt.is_file():
         ckpt = torch.load(last_ckpt, map_location=device)
-        model.load_state_dict(ckpt["model"])
+        model.load_state_dict(ckpt["model"], strict=False)
         optimizer.load_state_dict(ckpt["optimizer"])
         scheduler.load_state_dict(ckpt["scheduler"])
         if "scaler" in ckpt:
@@ -306,21 +313,22 @@ def train_one_run(
         if val_metrics["acc_pct"] > best_val_acc:
             best_val_acc = val_metrics["acc_pct"]
             best_epoch = epoch
-            torch.save({"epoch": epoch, "model": model.state_dict(), "val_metrics": val_metrics}, best_ckpt)
+            torch.save({"epoch": epoch, "model": _trainable_state_dict(model), "val_metrics": val_metrics}, best_ckpt)
 
-        torch.save(
-            {
-                "epoch": epoch,
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "scaler": scaler.state_dict(),
-                "best_val_acc": best_val_acc,
-                "best_epoch": best_epoch,
-                "history": history,
-            },
-            last_ckpt,
-        )
+        if epoch < epochs:
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model": _trainable_state_dict(model),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(),
+                    "best_val_acc": best_val_acc,
+                    "best_epoch": best_epoch,
+                    "history": history,
+                },
+                last_ckpt,
+            )
         print(
             f"[{run_name}] Ep {epoch:02d}/{epochs} | loss={ep_row['train_loss']:.4f} | "
             f"val_acc={val_metrics['acc_pct']:.2f}% | val_uar={val_metrics['uar']:.4f} | "
@@ -330,9 +338,15 @@ def train_one_run(
     # Đánh giá trên tập Test bằng checkpoint tốt nhất
     if best_ckpt.is_file():
         best_state = torch.load(best_ckpt, map_location=device)
-        model.load_state_dict(best_state["model"])
+        model.load_state_dict(best_state["model"], strict=False)
     val_best_metrics = evaluate(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Best Val")
     test_metrics = evaluate(model, dl_test, device, use_amp=use_amp, desc=f"{run_name} | Best Test")
+
+    # Dọn dẹp checkpoint tạm để không đầy ổ 20GB của Kaggle
+    if last_ckpt.is_file():
+        last_ckpt.unlink()
+    if not keep_best_ckpt and best_ckpt.is_file():
+        best_ckpt.unlink()
 
     result = {
         "run_name": run_name,

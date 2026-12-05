@@ -69,6 +69,7 @@ def _run_named_config(
     num_workers: int,
     resume: bool,
     measure_fps: bool,
+    keep_best_ckpt: bool = False,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     faces_dir = faces_root / "faces_npz"
     splits_dir = faces_root / "splits"
@@ -104,6 +105,7 @@ def _run_named_config(
                 dual_train_views=dual_train_views,
                 num_workers=num_workers,
                 resume=resume,
+                keep_best_ckpt=keep_best_ckpt,
             )
             runs.append(res)
     else:
@@ -135,6 +137,7 @@ def _run_named_config(
                 dual_train_views=dual_train_views,
                 num_workers=num_workers,
                 resume=resume,
+                keep_best_ckpt=keep_best_ckpt,
             )
             runs.append(res)
 
@@ -233,6 +236,7 @@ def run_full_engageclip_suite(
             num_workers=num_workers,
             resume=resume,
             measure_fps=measure_fps,
+            keep_best_ckpt=exp_name.startswith(("01_full_", "02_full_")),
         )
         all_tables.append(df_stat)
         pd.concat(all_tables, ignore_index=True).to_csv(out_root / "summary_all_experiments.csv", index=False)
