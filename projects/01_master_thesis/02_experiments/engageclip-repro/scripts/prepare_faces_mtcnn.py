@@ -198,7 +198,7 @@ def _sample_indices(total_frames: int, num_frames: int, view_idx: int, num_views
 
 
 def read_sampled_rgb_frames(video_path: Path, num_frames: int, num_views: int) -> list[list[np.ndarray]]:
-    """Read `num_views` sequences of `num_frames` RGB frames safely (handles corrupted 1000fps headers)."""
+    """Read `num_views` sequences of `num_frames` RGB frames via 1 fast linear `cap.grab()` pass (no H.264 seek)."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Không mở được video: {video_path}")
@@ -206,55 +206,50 @@ def read_sampled_rgb_frames(video_path: Path, num_frames: int, num_views: int) -
     reported = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
 
-    # Nếu header báo quá lớn (lỗi 1000fps WebRTC) hoặc <=0, đọc tuần tự với bước nhảy để tránh treo seek
+    # Nếu header hỏng (1000fps WebRTC hoặc <=0), đọc tuần tự với bước nhảy để tránh treo
     if reported <= 0 or fps > 60.0 or reported > 1500:
         all_frames: list[np.ndarray] = []
         max_scan = 2500
-        stride = max(1, reported // 200) if reported > 200 else 1
+        stride = max(1, reported // 120) if reported > 120 else 1
         i = 0
         while i < max_scan:
-            ok, frame = cap.read()
-            if not ok:
+            if not cap.grab():
                 break
             if i % stride == 0:
-                all_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                ok, frame = cap.retrieve()
+                if ok and frame is not None:
+                    all_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             i += 1
         cap.release()
         if not all_frames:
             raise RuntimeError(f"Video không có frame đọc được: {video_path}")
-        views: list[list[np.ndarray]] = []
-        for v in range(num_views):
-            idxs = _sample_indices(len(all_frames), num_frames, v, num_views)
-            views.append([all_frames[j] for j in idxs])
-        return views
+        return [[all_frames[j] for j in _sample_indices(len(all_frames), num_frames, v, num_views)] for v in range(num_views)]
 
-    all_needed: set[int] = set()
-    view_indices: list[np.ndarray] = []
-    for v in range(num_views):
-        idxs = _sample_indices(reported, num_frames, v, num_views)
-        view_indices.append(idxs)
-        all_needed.update(int(x) for x in idxs)
+    view_indices = [_sample_indices(reported, num_frames, v, num_views) for v in range(num_views)]
+    needed = {int(x) for idxs in view_indices for x in idxs}
+    max_needed = max(needed)
 
     frame_cache: dict[int, np.ndarray] = {}
     last_good: np.ndarray | None = None
-    for f_idx in sorted(all_needed):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-        ok, frame = cap.read()
-        if ok and frame is not None:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frame_cache[f_idx] = rgb
-            last_good = rgb
-        elif last_good is not None:
-            frame_cache[f_idx] = last_good
+    cur = 0
+    while cur <= max_needed:
+        if not cap.grab():
+            break
+        if cur in needed:
+            ok, frame = cap.retrieve()
+            if ok and frame is not None:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                frame_cache[cur] = rgb
+                last_good = rgb
+            elif last_good is not None:
+                frame_cache[cur] = last_good
+        cur += 1
     cap.release()
 
     if not frame_cache:
         raise RuntimeError(f"Không đọc được frame nào từ: {video_path}")
     first_valid = next(iter(frame_cache.values()))
-    views = []
-    for idxs in view_indices:
-        views.append([frame_cache.get(int(j), first_valid) for j in idxs])
-    return views
+    return [[frame_cache.get(int(j), last_good if last_good is not None else first_valid) for j in idxs] for idxs in view_indices]
 
 
 def _center_crop_square(rgb: np.ndarray, image_size: int) -> np.ndarray:
