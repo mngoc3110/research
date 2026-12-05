@@ -1,0 +1,486 @@
+"""Huấn luyện & đánh giá tái hiện nguyên bản EngageCLIP (Jiang et al., EAAI 2026) trên 2 giao thức:
+
+  1. `--protocol official`: Giao thức chuẩn EmotiW 2023 / EngageNet (94 / 11 / 28 người, chạy đa seed).
+  2. `--protocol cv5`: Giao thức giống bài báo EngageCLIP (5-fold Subject-Independent CV, tỷ lệ 3:1:1).
+
+Đầy đủ 6 thang đo giống `engagenet-baselines-repro` (`acc_pct`, `macro_f1`, `uar`, `qwk`,
+`mae_expected`, `ece`) + số lỗi nhảy cóc cực đoan `0 <-> 3` (`extreme_jumps_0_3`), hỗ trợ
+AMP fp16, gradient accumulation cho Kaggle T4 16GB, lưu checkpoint resume từng epoch và thanh tiến trình `tqdm`.
+
+Ví dụ chạy trên Kaggle:
+  # Phiên bản 1: Chuẩn EngageNet (94/11/28), 3 seeds
+  python scripts/train_engageclip.py \
+      --faces-root /kaggle/working/engageclip_faces \
+      --out-dir /kaggle/working/repro_engageclip_official \
+      --protocol official --seeds 42 123 2024 \
+      --batch-size 8 --grad-accum 4 --epochs 50 --amp --resume
+
+  # Phiên bản 2: Giống bài báo EngageCLIP (5-fold CV 3:1:1)
+  python scripts/train_engageclip.py \
+      --faces-root /kaggle/working/engageclip_faces \
+      --out-dir /kaggle/working/repro_engageclip_cv5 \
+      --protocol cv5 --folds 0 1 2 3 4 \
+      --batch-size 8 --grad-accum 4 --epochs 50 --amp --resume
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from sklearn.metrics import accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, recall_score
+from torch.utils.data import DataLoader, Dataset
+from torchvision.transforms import v2 as T
+from tqdm.auto import tqdm
+
+try:
+    from scripts.engageclip_model import EngageCLIP, EngageCLIPConfig
+except ImportError:
+    from engageclip_model import EngageCLIP, EngageCLIPConfig
+
+CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def compute_ece(probs: np.ndarray, targets: np.ndarray, n_bins: int = 15) -> float:
+    confidences = probs.max(axis=1)
+    predictions = probs.argmax(axis=1)
+    accuracies = (predictions == targets).astype(np.float64)
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = max(len(targets), 1)
+    for lo, hi in zip(bins[:-1], bins[1:]):
+        mask = (confidences > lo) & (confidences <= hi) if lo > 0 else (confidences >= lo) & (confidences <= hi)
+        if np.any(mask):
+            ece += (mask.sum() / n) * abs(accuracies[mask].mean() - confidences[mask].mean())
+    return float(ece)
+
+
+def compute_all_metrics(logits: np.ndarray, targets: np.ndarray) -> dict[str, Any]:
+    probs = torch.softmax(torch.from_numpy(logits), dim=-1).numpy()
+    preds = probs.argmax(axis=1)
+    acc_pct = float(accuracy_score(targets, preds) * 100.0)
+    macro_f1 = float(f1_score(targets, preds, average="macro", zero_division=0))
+    uar = float(recall_score(targets, preds, average="macro", zero_division=0))
+    qwk = float(cohen_kappa_score(targets, preds, weights="quadratic"))
+    class_vals = np.arange(probs.shape[1], dtype=np.float64)
+    expected_score = (probs * class_vals[None, :]).sum(axis=1)
+    mae_expected = float(np.abs(expected_score - targets).mean())
+    ece = compute_ece(probs, targets)
+    cm = confusion_matrix(targets, preds, labels=list(range(probs.shape[1])))
+    extreme_jumps_0_3 = int(cm[0, 3] + cm[3, 0]) if cm.shape == (4, 4) else 0
+    return {
+        "acc_pct": round(acc_pct, 4),
+        "macro_f1": round(macro_f1, 6),
+        "uar": round(uar, 6),
+        "qwk": round(qwk, 6),
+        "mae_expected": round(mae_expected, 6),
+        "ece": round(ece, 6),
+        "extreme_jumps_0_3": extreme_jumps_0_3,
+        "confusion_matrix": cm.tolist(),
+    }
+
+
+class EngageFaceDataset(Dataset):
+    """Đọc các chuỗi khuôn mặt `.npz` (T, 224, 224, 3) với augment chuẩn EngageCLIP Sec 4.2."""
+
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        faces_dir: Path,
+        is_train: bool = True,
+        dual_train_views: bool = True,
+        image_size: int = 224,
+    ) -> None:
+        self.faces_dir = faces_dir
+        self.is_train = is_train
+        self.samples: list[tuple[str, int, str]] = []
+
+        for row in df.itertuples(index=False):
+            npz_path = faces_dir / f"{row.clip_id}.npz"
+            if not npz_path.is_file():
+                continue
+            self.samples.append((row.clip_id, int(row.label_id), "view_0"))
+            if is_train and dual_train_views:
+                self.samples.append((row.clip_id, int(row.label_id), "view_1"))
+
+        if is_train:
+            self.transform = T.Compose(
+                [
+                    T.RandomResizedCrop(image_size, scale=(0.8, 1.0), antialias=True),
+                    T.RandomHorizontalFlip(p=0.5),
+                    T.RandomRotation(degrees=10),
+                    T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
+                    T.ToDtype(torch.float32, scale=True),
+                    T.Normalize(mean=CLIP_MEAN, std=CLIP_STD),
+                ]
+            )
+        else:
+            self.transform = T.Compose(
+                [
+                    T.Resize((image_size, image_size), antialias=True),
+                    T.ToDtype(torch.float32, scale=True),
+                    T.Normalize(mean=CLIP_MEAN, std=CLIP_STD),
+                ]
+            )
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
+        clip_id, label_id, view_key = self.samples[idx]
+        with np.load(self.faces_dir / f"{clip_id}.npz") as data:
+            arr = data[view_key] if view_key in data else data["view_0"]  # (T, H, W, 3) uint8
+        # Chuyển sang (T, 3, H, W) uint8 để torchvision.transforms.v2 xử lý đồng bộ cả chuỗi
+        vid = torch.from_numpy(np.ascontiguousarray(arr)).permute(0, 3, 1, 2)
+        vid = self.transform(vid)
+        return vid, label_id
+
+
+@torch.no_grad()
+def evaluate(model: nn.Module, loader: DataLoader, device: torch.device, use_amp: bool, desc: str) -> dict[str, Any]:
+    model.eval()
+    all_logits: list[np.ndarray] = []
+    all_targets: list[np.ndarray] = []
+    for frames, targets in tqdm(loader, desc=desc, leave=False):
+        frames = frames.to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+            out = model(frames)
+        all_logits.append(out["logits"].float().cpu().numpy())
+        all_targets.append(targets.numpy())
+    logits_np = np.concatenate(all_logits, axis=0)
+    targets_np = np.concatenate(all_targets, axis=0)
+    return compute_all_metrics(logits_np, targets_np)
+
+
+def train_one_run(
+    run_name: str,
+    df_train: pd.DataFrame,
+    df_val: pd.DataFrame,
+    df_test: pd.DataFrame,
+    faces_dir: Path,
+    run_dir: Path,
+    cfg: EngageCLIPConfig,
+    seed: int,
+    epochs: int = 50,
+    batch_size: int = 8,
+    grad_accum: int = 4,
+    lr_vision: float = 1e-5,
+    lr_temporal: float = 1e-2,
+    lr_prompts: float = 1e-3,
+    weight_decay: float = 1e-4,
+    use_amp: bool = True,
+    use_class_weight: bool = False,
+    dual_train_views: bool = True,
+    num_workers: int = 2,
+    resume: bool = True,
+) -> dict[str, Any]:
+    set_seed(seed)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    ds_train = EngageFaceDataset(df_train, faces_dir, is_train=True, dual_train_views=dual_train_views)
+    ds_val = EngageFaceDataset(df_val, faces_dir, is_train=False, dual_train_views=False)
+    ds_test = EngageFaceDataset(df_test, faces_dir, is_train=False, dual_train_views=False)
+
+    dl_train = DataLoader(ds_train, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, drop_last=True)
+    dl_val = DataLoader(ds_val, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    dl_test = DataLoader(ds_test, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+
+    model = EngageCLIP(cfg).to(device)
+    trainable_params = model.count_trainable_parameters()
+
+    # Tùy chọn class_weight (mặc định False đúng bài gốc EngageCLIP)
+    if use_class_weight:
+        counts = np.bincount(df_train["label_id"].to_numpy(), minlength=4).astype(np.float64)
+        weights = counts.sum() / (4.0 * np.maximum(counts, 1.0))
+        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device))
+    else:
+        criterion = nn.CrossEntropyLoss()
+
+    param_groups = model.get_optimizer_param_groups(
+        lr_vision=lr_vision, lr_temporal=lr_temporal, lr_prompts=lr_prompts, weight_decay=weight_decay
+    )
+    optimizer = torch.optim.SGD(param_groups, momentum=0.9)
+    scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[30, 40], gamma=0.1)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
+
+    last_ckpt = run_dir / "checkpoint_last.pt"
+    best_ckpt = run_dir / "checkpoint_best.pt"
+    start_epoch = 1
+    best_val_acc = -1.0
+    best_epoch = 0
+    history: list[dict[str, Any]] = []
+
+    if resume and last_ckpt.is_file():
+        ckpt = torch.load(last_ckpt, map_location=device)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        scheduler.load_state_dict(ckpt["scheduler"])
+        if "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        start_epoch = int(ckpt["epoch"]) + 1
+        best_val_acc = float(ckpt.get("best_val_acc", -1.0))
+        best_epoch = int(ckpt.get("best_epoch", 0))
+        history = list(ckpt.get("history", []))
+        print(f"[Resume] {run_name}: tiếp tục từ epoch {start_epoch}/{epochs} (best val acc={best_val_acc:.2f}% @ ep {best_epoch})")
+
+    t0 = time.time()
+    for epoch in range(start_epoch, epochs + 1):
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        running_loss = 0.0
+        n_steps = 0
+
+        pbar = tqdm(dl_train, desc=f"{run_name} | Ep {epoch:02d}/{epochs}", leave=False)
+        for step, (frames, targets) in enumerate(pbar, start=1):
+            frames = frames.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+
+            with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+                out = model(frames)
+                loss = criterion(out["logits"], targets) / float(grad_accum)
+
+            scaler.scale(loss).backward()
+            running_loss += float(loss.item()) * float(grad_accum)
+            n_steps += 1
+
+            if step % grad_accum == 0 or step == len(dl_train):
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+
+            pbar.set_postfix(loss=f"{running_loss / n_steps:.4f}")
+
+        scheduler.step()
+        val_metrics = evaluate(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}")
+        ep_row = {
+            "epoch": epoch,
+            "train_loss": round(running_loss / max(n_steps, 1), 5),
+            "val_acc_pct": val_metrics["acc_pct"],
+            "val_uar": val_metrics["uar"],
+            "val_macro_f1": val_metrics["macro_f1"],
+            "val_qwk": val_metrics["qwk"],
+        }
+        history.append(ep_row)
+
+        if val_metrics["acc_pct"] > best_val_acc:
+            best_val_acc = val_metrics["acc_pct"]
+            best_epoch = epoch
+            torch.save({"epoch": epoch, "model": model.state_dict(), "val_metrics": val_metrics}, best_ckpt)
+
+        torch.save(
+            {
+                "epoch": epoch,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict(),
+                "best_val_acc": best_val_acc,
+                "best_epoch": best_epoch,
+                "history": history,
+            },
+            last_ckpt,
+        )
+        print(
+            f"[{run_name}] Ep {epoch:02d}/{epochs} | loss={ep_row['train_loss']:.4f} | "
+            f"val_acc={val_metrics['acc_pct']:.2f}% | val_uar={val_metrics['uar']:.4f} | "
+            f"val_f1={val_metrics['macro_f1']:.4f} | best={best_val_acc:.2f}%@ep{best_epoch}"
+        )
+
+    # Đánh giá trên tập Test bằng checkpoint tốt nhất
+    if best_ckpt.is_file():
+        best_state = torch.load(best_ckpt, map_location=device)
+        model.load_state_dict(best_state["model"])
+    val_best_metrics = evaluate(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Best Val")
+    test_metrics = evaluate(model, dl_test, device, use_amp=use_amp, desc=f"{run_name} | Best Test")
+
+    result = {
+        "run_name": run_name,
+        "seed": seed,
+        "trainable_params": trainable_params,
+        "best_epoch": best_epoch,
+        "elapsed_min": round((time.time() - t0) / 60.0, 2),
+        "n_train_samples": len(ds_train),
+        "n_val_clips": len(ds_val),
+        "n_test_clips": len(ds_test),
+        "val": val_best_metrics,
+        "test": test_metrics,
+        "history": history,
+    }
+    (run_dir / "metrics.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    return result
+
+
+def summarize_runs(runs: list[dict[str, Any]], protocol: str, out_dir: Path) -> pd.DataFrame:
+    rows = []
+    for r in runs:
+        for split_key in ("val", "test"):
+            m = r[split_key]
+            rows.append(
+                {
+                    "protocol": protocol,
+                    "run_name": r["run_name"],
+                    "seed": r["seed"],
+                    "split": split_key,
+                    "best_epoch": r["best_epoch"],
+                    "trainable_params": r["trainable_params"],
+                    "acc_pct": m["acc_pct"],
+                    "macro_f1": m["macro_f1"],
+                    "uar": m["uar"],
+                    "qwk": m["qwk"],
+                    "mae_expected": m["mae_expected"],
+                    "ece": m["ece"],
+                    "extreme_jumps_0_3": m["extreme_jumps_0_3"],
+                }
+            )
+    df_runs = pd.DataFrame(rows)
+    df_runs.to_csv(out_dir / "summary_per_run.csv", index=False)
+
+    metric_cols = ["acc_pct", "macro_f1", "uar", "qwk", "mae_expected", "ece", "extreme_jumps_0_3"]
+    agg_rows = []
+    for split_key, grp in df_runs.groupby("split", sort=False):
+        row: dict[str, Any] = {
+            "protocol": protocol,
+            "split": split_key,
+            "n_runs": len(grp),
+            "trainable_params": int(grp["trainable_params"].iloc[0]),
+            "mean_best_ep": round(float(grp["best_epoch"].mean()), 1),
+        }
+        for col in metric_cols:
+            mu = float(grp[col].mean())
+            sd = float(grp[col].std(ddof=1)) if len(grp) > 1 else 0.0
+            if col == "acc_pct":
+                row[col] = f"{mu:.2f} ± {sd:.2f}"
+            elif col == "extreme_jumps_0_3":
+                row[col] = f"{mu:.1f} ± {sd:.1f}"
+            else:
+                row[col] = f"{mu:.4f} ± {sd:.4f}"
+        agg_rows.append(row)
+
+    df_stats = pd.DataFrame(agg_rows)
+    df_stats.to_csv(out_dir / "summary_mean_std.csv", index=False)
+    return df_stats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Tái hiện nguyên bản EngageCLIP trên 2 giao thức EngageNet.")
+    parser.add_argument("--faces-root", type=Path, required=True, help="Thư mục output của prepare_faces_mtcnn.py")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--protocol", choices=["official", "cv5"], default="official")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 2024], help="Dùng cho --protocol official")
+    parser.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4], help="Dùng cho --protocol cv5")
+    parser.add_argument("--backbone", type=str, default="ViT-B-32")
+    parser.add_argument("--pretrained", type=str, default="openai")
+    parser.add_argument("--num-frames", type=int, default=20)
+    parser.add_argument("--num-global-prompts", type=int, default=10)
+    parser.add_argument("--num-text-prompts", type=int, default=8)
+    parser.add_argument("--temperature", type=float, default=0.01)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=4, help="batch_size * grad_accum = 32 đúng bài gốc")
+    parser.add_argument("--lr-vision", type=float, default=1e-5)
+    parser.add_argument("--lr-temporal", type=float, default=1e-2)
+    parser.add_argument("--lr-prompts", type=float, default=1e-3)
+    parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--use-class-weight", action="store_true")
+    parser.add_argument("--no-dual-views", action="store_true")
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+
+    faces_dir = args.faces_root / "faces_npz"
+    splits_dir = args.faces_root / "splits"
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = EngageCLIPConfig(
+        backbone=args.backbone,
+        pretrained=args.pretrained,
+        num_frames=args.num_frames,
+        num_global_prompts=args.num_global_prompts,
+        num_text_prompts=args.num_text_prompts,
+        temperature=args.temperature,
+    )
+
+    completed_runs: list[dict[str, Any]] = []
+    if args.protocol == "official":
+        df = pd.read_csv(splits_dir / "official_94_11_28.csv")
+        df_tr = df[df["official_split"] == "Train"].reset_index(drop=True)
+        df_va = df[df["official_split"] == "Validation"].reset_index(drop=True)
+        df_te = df[df["official_split"] == "Test"].reset_index(drop=True)
+
+        for s in tqdm(args.seeds, desc="Protocol 1 (Official 94/11/28)"):
+            res = train_one_run(
+                run_name=f"official_seed{s}",
+                df_train=df_tr,
+                df_val=df_va,
+                df_test=df_te,
+                faces_dir=faces_dir,
+                run_dir=args.out_dir / f"seed_{s}",
+                cfg=cfg,
+                seed=s,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                grad_accum=args.grad_accum,
+                lr_vision=args.lr_vision,
+                lr_temporal=args.lr_temporal,
+                lr_prompts=args.lr_prompts,
+                use_amp=args.amp,
+                use_class_weight=args.use_class_weight,
+                dual_train_views=not args.no_dual_views,
+                num_workers=args.num_workers,
+                resume=args.resume,
+            )
+            completed_runs.append(res)
+    else:
+        df = pd.read_csv(splits_dir / "cv5_3_1_1.csv")
+        for f in tqdm(args.folds, desc="Protocol 2 (EngageCLIP 5-Fold 3:1:1)"):
+            col = f"fold_{f}_split"
+            df_tr = df[df[col] == "Train"].reset_index(drop=True)
+            df_va = df[df[col] == "Validation"].reset_index(drop=True)
+            df_te = df[df[col] == "Test"].reset_index(drop=True)
+            res = train_one_run(
+                run_name=f"cv5_fold{f}",
+                df_train=df_tr,
+                df_val=df_va,
+                df_test=df_te,
+                faces_dir=faces_dir,
+                run_dir=args.out_dir / f"fold_{f}",
+                cfg=cfg,
+                seed=42 + f,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                grad_accum=args.grad_accum,
+                lr_vision=args.lr_vision,
+                lr_temporal=args.lr_temporal,
+                lr_prompts=args.lr_prompts,
+                use_amp=args.amp,
+                use_class_weight=args.use_class_weight,
+                dual_train_views=not args.no_dual_views,
+                num_workers=args.num_workers,
+                resume=args.resume,
+            )
+            completed_runs.append(res)
+
+    df_stats = summarize_runs(completed_runs, protocol=args.protocol, out_dir=args.out_dir)
+    print("\n================ TỔNG HỢP KẾT QUẢ ENGAGECLIP ================")
+    print(df_stats.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
