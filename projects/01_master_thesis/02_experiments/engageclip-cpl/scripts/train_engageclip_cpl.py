@@ -34,9 +34,9 @@ try:
         ENGAGENET_CLASS_NAMES,
         ConceptCacheArtifacts,
         build_visual_concept_cache,
-        extract_frozen_clip_visual_features,
+        extract_frozen_clip_multi_features,
     )
-    from scripts.engageclip_cpl_model import EngageCLIPCPL, EngageCLIPCPLConfig
+    from scripts.engageclip_cpl_model import EngageCLIPCPL, EngageCLIPCPLConfig, FrozenFastCLIPCPL
 except ImportError:
     from cpl_concept_cache import (
         CLIP_MEAN,
@@ -44,9 +44,9 @@ except ImportError:
         ENGAGENET_CLASS_NAMES,
         ConceptCacheArtifacts,
         build_visual_concept_cache,
-        extract_frozen_clip_visual_features,
+        extract_frozen_clip_multi_features,
     )
-    from engageclip_cpl_model import EngageCLIPCPL, EngageCLIPCPLConfig
+    from engageclip_cpl_model import EngageCLIPCPL, EngageCLIPCPLConfig, FrozenFastCLIPCPL
 
 
 def set_seed(seed: int) -> None:
@@ -137,6 +137,200 @@ def precompute_prompt_text_features(
             unique_prompts[k] = e
 
     return {cid: unique_prompts[tuple(cache.clip_topk_indices[cid])] for cid in clip_ids if cid in cache.clip_topk_indices}
+
+
+class FrozenFeatureCPLDataset(Dataset):
+    """Dataset siêu nhanh đọc feature đã trích sẵn `(T, D')` + `(Q, D_vis)` + `f_t` `(K_cls, D')`."""
+
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        frame_embs_map: dict[str, torch.Tensor],
+        multi_level_map: dict[str, torch.Tensor],
+        text_feat_map: dict[str, torch.Tensor],
+    ) -> None:
+        self.samples: list[tuple[str, int]] = []
+        self.frame_embs_map = frame_embs_map
+        self.multi_level_map = multi_level_map
+        self.text_feat_map = text_feat_map
+        for row in df.itertuples(index=False):
+            cid = row.clip_id
+            if cid in frame_embs_map and cid in multi_level_map and cid in text_feat_map:
+                self.samples.append((cid, int(row.label_id)))
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, str]:
+        cid, label_id = self.samples[idx]
+        return self.frame_embs_map[cid], self.multi_level_map[cid], self.text_feat_map[cid], label_id, cid
+
+
+@torch.no_grad()
+def evaluate_fast_frozen(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    model.eval()
+    all_logits: list[np.ndarray] = []
+    all_targets: list[np.ndarray] = []
+    all_cids: list[str] = []
+    for f_embs, m_vis, t_feats, targets, cids in loader:
+        out = model(
+            f_embs.to(device, non_blocking=True),
+            m_vis.to(device, non_blocking=True),
+            t_feats.to(device, non_blocking=True),
+        )
+        all_logits.append(out["logits"].float().cpu().numpy())
+        all_targets.append(targets.numpy())
+        all_cids.extend(list(cids))
+
+    logits_np = np.concatenate(all_logits, axis=0)
+    targets_np = np.concatenate(all_targets, axis=0)
+    preds_np = logits_np.argmax(axis=1)
+    metrics = compute_all_metrics(logits_np, targets_np)
+    per_clip = [
+        {"clip_id": cid, "y_true": int(yt), "y_pred": int(yp)}
+        for cid, yt, yp in zip(all_cids, targets_np.tolist(), preds_np.tolist())
+    ]
+    return metrics, per_clip
+
+
+def train_one_fast_frozen_run(
+    run_name: str,
+    df_train: pd.DataFrame,
+    df_val: pd.DataFrame,
+    df_test: pd.DataFrame,
+    feat_bundle: dict[str, dict[str, torch.Tensor]],
+    run_dir: Path,
+    cfg: EngageCLIPCPLConfig,
+    cache: ConceptCacheArtifacts,
+    text_feat_map: dict[str, torch.Tensor],
+    seed: int,
+    epochs: int = 50,
+    batch_size: int = 128,
+    lr: float = 1e-3,
+    weight_decay: float = 1e-4,
+    use_class_weight: bool = False,
+    keep_best_ckpt: bool = False,
+) -> dict[str, Any]:
+    """Huấn luyện siêu nhanh (~1–2 phút/run trên Colab T4) theo Fig. 3c CPL (khóa cả Visual & Text Encoder)."""
+    set_seed(seed)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    fr_map = feat_bundle["frame_embs"]
+    mv_map = feat_bundle["multi_level_vis"]
+    ds_tr = FrozenFeatureCPLDataset(df_train, fr_map, mv_map, text_feat_map)
+    ds_va = FrozenFeatureCPLDataset(df_val, fr_map, mv_map, text_feat_map)
+    ds_te = FrozenFeatureCPLDataset(df_test, fr_map, mv_map, text_feat_map)
+
+    dl_tr = DataLoader(ds_tr, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True)
+    dl_va = DataLoader(ds_va, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
+    dl_te = DataLoader(ds_te, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
+
+    sample_mv = next(iter(mv_map.values()))
+    sample_fr = next(iter(fr_map.values()))
+    model = FrozenFastCLIPCPL(
+        cfg,
+        vision_width=int(sample_mv.shape[-1]),
+        embed_dim=int(sample_fr.shape[-1]),
+    ).to(device)
+    trainable_params = model.count_trainable_parameters()
+
+    if use_class_weight:
+        counts = np.bincount(df_train["label_id"].to_numpy(), minlength=4).astype(np.float64)
+        weights = counts.sum() / (4.0 * np.maximum(counts, 1.0))
+        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device))
+    else:
+        criterion = nn.CrossEntropyLoss()
+
+    # Đúng optimizer AdamW + CosineAnnealingLR trong Implementation Details (tr. 6) bài CPL
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
+
+    best_ckpt = run_dir / "checkpoint_best.pt"
+    best_val_score = -1.0
+    best_epoch = 0
+    history: list[dict[str, Any]] = []
+    t0 = time.time()
+
+    pbar = tqdm(range(1, epochs + 1), desc=f"{run_name} (Fast CPL)", leave=False)
+    for epoch in pbar:
+        model.train()
+        running_loss = 0.0
+        n_steps = 0
+        for f_embs, m_vis, t_feats, targets, _ in dl_tr:
+            optimizer.zero_grad(set_to_none=True)
+            out = model(
+                f_embs.to(device, non_blocking=True),
+                m_vis.to(device, non_blocking=True),
+                t_feats.to(device, non_blocking=True),
+            )
+            loss = criterion(out["logits"], targets.to(device, non_blocking=True))
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            running_loss += float(loss.item())
+            n_steps += 1
+        scheduler.step()
+
+        val_m, _ = evaluate_fast_frozen(model, dl_va, device)
+        sel_score = val_m["uar"] if use_class_weight else val_m["acc_pct"]
+        history.append(
+            {
+                "epoch": epoch,
+                "train_loss": round(running_loss / max(n_steps, 1), 5),
+                "val_acc_pct": val_m["acc_pct"],
+                "val_uar": val_m["uar"],
+                "val_macro_f1": val_m["macro_f1"],
+                "val_qwk": val_m["qwk"],
+            }
+        )
+        if sel_score > best_val_score:
+            best_val_score = sel_score
+            best_epoch = epoch
+            torch.save({"epoch": epoch, "model": _trainable_state_dict(model), "val_metrics": val_m}, best_ckpt)
+
+        pbar.set_postfix(loss=f"{running_loss / max(n_steps, 1):.3f}", v_acc=f"{val_m['acc_pct']:.1f}", v_uar=f"{val_m['uar']:.3f}")
+
+    if best_ckpt.is_file():
+        model.load_state_dict(torch.load(best_ckpt, map_location=device)["model"], strict=False)
+    val_best_metrics, _ = evaluate_fast_frozen(model, dl_va, device)
+    test_metrics, test_preds = evaluate_fast_frozen(model, dl_te, device)
+
+    explanations = [
+        {
+            **rec,
+            "top_concepts": [cache.concepts[i] for i in cache.clip_topk_indices.get(rec["clip_id"], [])],
+            "top_scores": cache.clip_topk_scores.get(rec["clip_id"], []),
+        }
+        for rec in test_preds
+    ]
+    (run_dir / "test_concept_explanations.json").write_text(
+        json.dumps(explanations, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    if not keep_best_ckpt and best_ckpt.is_file():
+        best_ckpt.unlink()
+
+    result = {
+        "run_name": run_name,
+        "seed": seed,
+        "trainable_params": trainable_params,
+        "best_epoch": best_epoch,
+        "elapsed_min": round((time.time() - t0) / 60.0, 3),
+        "val": val_best_metrics,
+        "test": test_metrics,
+        "history": history,
+    }
+    (run_dir / "metrics.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(
+        f"[{run_name}] DONE ({result['elapsed_min']}m) | best@ep{best_epoch} | "
+        f"Test Acc={test_metrics['acc_pct']:.2f}% | UAR={test_metrics['uar']:.4f} | "
+        f"F1={test_metrics['macro_f1']:.4f} | QWK={test_metrics['qwk']:.4f} | jumps0<->3={test_metrics['extreme_jumps_0_3']}"
+    )
+    return result
 
 
 class EngageCLIPCPLDataset(Dataset):
@@ -471,22 +665,33 @@ def summarize_cpl_runs(runs: list[dict[str, Any]], protocol: str, exp_name: str,
 def run_engageclip_cpl_suite(
     faces_root: Path,
     out_root: Path,
+    mode: str = "fast_frozen",
+    concepts_json: Path | None = None,
+    feat_cache_path: Path | None = None,
     seeds: tuple[int, ...] = (42, 123, 2024),
     folds: tuple[int, ...] = (0, 1, 2, 3, 4),
     epochs: int = 50,
     batch_size: int = 8,
     grad_accum: int = 4,
+    fast_batch_size: int = 128,
     top_k_concepts: int = 10,
     top_m_proto: int = 1,
     use_amp: bool = True,
+    use_class_weight: bool = False,
     dual_train_views: bool = True,
     num_workers: int = 0,
     resume: bool = True,
     run_official_full: bool = True,
     run_cv5_full: bool = True,
     run_cpl_ablation: bool = True,
+    run_official_cw: bool = True,
 ) -> pd.DataFrame:
-    """Chạy đầy đủ EngageCLIP + CPL (Official + CV5 + Ablation Table 4 CPL)."""
+    """Chạy đầy đủ EngageCLIP + CPL (Official + CV5 + Ablation Table 4 CPL).
+
+    - `mode="fast_frozen"` (Khuyên dùng cho Colab): đúng Fig. 3c CPL khóa cả Visual & Text Encoder;
+      trích feature 1 lần (~6–8 phút trên T4), sau đó train mỗi run 50 epoch chỉ ~1–2 phút.
+    - `mode="e2e_vplm"`: chạy toàn bộ Video Branch End-to-End (ViT + CTA + VPLM) từ ảnh mặt 224x224.
+    """
     import open_clip
 
     faces_dir = faces_root / "faces_npz"
@@ -501,19 +706,22 @@ def run_engageclip_cpl_suite(
 
     df_off = pd.read_csv(splits_dir / "official_94_11_28.csv")
     all_cids = [cid for cid in df_off["clip_id"].tolist() if (faces_dir / f"{cid}.npz").is_file()]
-    vis_cache_path = out_root / "frozen_clip_visual.pt"
-    if resume and vis_cache_path.is_file():
-        precomputed_vis = torch.load(vis_cache_path, map_location="cpu", weights_only=False)
+    feat_cache_path = Path(feat_cache_path) if feat_cache_path is not None else (out_root / "frozen_clip_features.pt")
+    if resume and feat_cache_path.is_file():
+        feat_bundle = torch.load(feat_cache_path, map_location="cpu", weights_only=False)
     else:
-        precomputed_vis = extract_frozen_clip_visual_features(
+        feat_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        feat_bundle = extract_frozen_clip_multi_features(
             clip_model=clip_model, clip_ids=all_cids, faces_dir=faces_dir, device=device, use_amp=use_amp, num_workers=num_workers
         )
-        torch.save(precomputed_vis, vis_cache_path)
+        torch.save(feat_bundle, feat_cache_path)
+    precomputed_vis = feat_bundle["clip_mean"]
 
     all_tables: list[pd.DataFrame] = []
 
     def _get_cache_and_tf(tag: str, df_split: pd.DataFrame, train_cids: list[str], use_cgp: bool):
-        cpath = out_root / "caches" / f"{tag}_cache.pt"
+        c_suffix = Path(concepts_json).stem if concepts_json is not None else "default80"
+        cpath = out_root / "caches" / f"{tag}_{c_suffix}_cache.pt"
         if resume and cpath.is_file():
             cache = ConceptCacheArtifacts.load(cpath)
         else:
@@ -526,6 +734,7 @@ def run_engageclip_cpl_suite(
                 device=device,
                 top_k=top_k_concepts,
                 top_m_proto=top_m_proto,
+                concepts_json=concepts_json,
                 use_amp=use_amp,
                 num_workers=num_workers,
                 precomputed_visual=precomputed_vis,
@@ -543,27 +752,81 @@ def run_engageclip_cpl_suite(
         )
         return cache, tf_map
 
-    # 1. Official 94/11/28 — Full CPL & Ablation Table 4 CPL
-    official_configs: list[tuple[str, EngageCLIPCPLConfig]] = []
+    def _dispatch_run(
+        run_name: str,
+        df_tr: pd.DataFrame,
+        df_va: pd.DataFrame,
+        df_te: pd.DataFrame,
+        rdir: Path,
+        cfg: EngageCLIPCPLConfig,
+        cache: ConceptCacheArtifacts,
+        tf_map: dict[str, torch.Tensor],
+        seed: int,
+        cw_flag: bool,
+        keep_ckpt: bool,
+    ) -> dict[str, Any]:
+        if mode == "fast_frozen":
+            return train_one_fast_frozen_run(
+                run_name=run_name,
+                df_train=df_tr,
+                df_val=df_va,
+                df_test=df_te,
+                feat_bundle=feat_bundle,
+                run_dir=rdir,
+                cfg=cfg,
+                cache=cache,
+                text_feat_map=tf_map,
+                seed=seed,
+                epochs=epochs,
+                batch_size=fast_batch_size,
+                use_class_weight=cw_flag,
+                keep_best_ckpt=keep_ckpt,
+            )
+        return train_one_cpl_run(
+            run_name=run_name,
+            df_train=df_tr,
+            df_val=df_va,
+            df_test=df_te,
+            faces_dir=faces_dir,
+            run_dir=rdir,
+            cfg=cfg,
+            cache=cache,
+            text_feat_map=tf_map,
+            seed=seed,
+            epochs=epochs,
+            batch_size=batch_size,
+            grad_accum=grad_accum,
+            use_amp=use_amp,
+            use_class_weight=cw_flag,
+            dual_train_views=dual_train_views,
+            num_workers=num_workers,
+            resume=resume,
+            keep_best_ckpt=keep_ckpt,
+        )
+
+    # 1. Official 94/11/28 — Full CPL, ClassWeight & Ablation Table 4 CPL
+    official_jobs: list[tuple[str, EngageCLIPCPLConfig, bool]] = []
     if run_official_full:
-        official_configs.append(("01_cpl_full_official", EngageCLIPCPLConfig(top_k_concepts=top_k_concepts)))
+        official_jobs.append(("01_cpl_full_official", EngageCLIPCPLConfig(top_k_concepts=top_k_concepts), use_class_weight))
+    if run_official_cw and not use_class_weight:
+        official_jobs.append(("01b_cpl_official_classweight", EngageCLIPCPLConfig(top_k_concepts=top_k_concepts), True))
     if run_cpl_ablation:
-        official_configs.extend(
+        official_jobs.extend(
             [
-                ("02_cpl_base_no_cgp_no_p_no_ta", EngageCLIPCPLConfig(use_cgp=False, use_projector=False, use_task_adapter=False)),
-                ("03_cpl_cgp_only", EngageCLIPCPLConfig(use_cgp=True, use_projector=False, use_task_adapter=False, top_k_concepts=top_k_concepts)),
-                ("04_cpl_cgp_projector", EngageCLIPCPLConfig(use_cgp=True, use_projector=True, use_task_adapter=False, top_k_concepts=top_k_concepts)),
+                ("02_cpl_base_no_cgp_no_p_no_ta", EngageCLIPCPLConfig(use_cgp=False, use_projector=False, use_task_adapter=False), False),
+                ("03_cpl_cgp_only", EngageCLIPCPLConfig(use_cgp=True, use_projector=False, use_task_adapter=False, top_k_concepts=top_k_concepts), False),
+                ("04_cpl_cgp_projector", EngageCLIPCPLConfig(use_cgp=True, use_projector=True, use_task_adapter=False, top_k_concepts=top_k_concepts), False),
             ]
         )
 
-    if official_configs:
+    if official_jobs:
         df_tr = df_off[df_off["official_split"] == "Train"].reset_index(drop=True)
         df_va = df_off[df_off["official_split"] == "Validation"].reset_index(drop=True)
         df_te = df_off[df_off["official_split"] == "Test"].reset_index(drop=True)
         cache_off, tf_cgp = _get_cache_and_tf("official", df_off, df_tr["clip_id"].tolist(), use_cgp=True)
         _, tf_nocgp = _get_cache_and_tf("official", df_off, df_tr["clip_id"].tolist(), use_cgp=False)
 
-        for exp_name, cfg in tqdm(official_configs, desc="EngageCLIP+CPL Official"):
+        for exp_name, cfg, cw_flag in tqdm(official_jobs, desc=f"EngageCLIP+CPL Official ({mode})"):
             exp_dir = out_root / exp_name
             exp_dir.mkdir(parents=True, exist_ok=True)
             tf_use = tf_cgp if cfg.use_cgp else tf_nocgp
@@ -575,25 +838,18 @@ def run_engageclip_cpl_suite(
                     runs.append(json.loads(mpath.read_text(encoding="utf-8")))
                     continue
                 runs.append(
-                    train_one_cpl_run(
+                    _dispatch_run(
                         run_name=f"{exp_name}_s{s}",
-                        df_train=df_tr,
-                        df_val=df_va,
-                        df_test=df_te,
-                        faces_dir=faces_dir,
-                        run_dir=rdir,
+                        df_tr=df_tr,
+                        df_va=df_va,
+                        df_te=df_te,
+                        rdir=rdir,
                         cfg=cfg,
                         cache=cache_off,
-                        text_feat_map=tf_use,
+                        tf_map=tf_use,
                         seed=s,
-                        epochs=epochs,
-                        batch_size=batch_size,
-                        grad_accum=grad_accum,
-                        use_amp=use_amp,
-                        dual_train_views=dual_train_views,
-                        num_workers=num_workers,
-                        resume=resume,
-                        keep_best_ckpt=(exp_name == "01_cpl_full_official"),
+                        cw_flag=cw_flag,
+                        keep_ckpt=exp_name.startswith("01"),
                     )
                 )
             all_tables.append(summarize_cpl_runs(runs, "official", exp_name, exp_dir))
@@ -606,7 +862,7 @@ def run_engageclip_cpl_suite(
         exp_dir.mkdir(parents=True, exist_ok=True)
         cfg = EngageCLIPCPLConfig(top_k_concepts=top_k_concepts)
         runs = []
-        for f in tqdm(folds, desc=f"[{exp_name}] folds"):
+        for f in tqdm(folds, desc=f"[{exp_name}] folds ({mode})"):
             rdir = exp_dir / f"fold_{f}"
             mpath = rdir / "metrics.json"
             if resume and mpath.is_file():
@@ -618,25 +874,18 @@ def run_engageclip_cpl_suite(
             df_te = df_cv[df_cv[col] == "Test"].reset_index(drop=True)
             cache_f, tf_f = _get_cache_and_tf(f"cv5_fold{f}", df_cv, df_tr["clip_id"].tolist(), use_cgp=True)
             runs.append(
-                train_one_cpl_run(
+                _dispatch_run(
                     run_name=f"{exp_name}_f{f}",
-                    df_train=df_tr,
-                    df_val=df_va,
-                    df_test=df_te,
-                    faces_dir=faces_dir,
-                    run_dir=rdir,
+                    df_tr=df_tr,
+                    df_va=df_va,
+                    df_te=df_te,
+                    rdir=rdir,
                     cfg=cfg,
                     cache=cache_f,
-                    text_feat_map=tf_f,
+                    tf_map=tf_f,
                     seed=42 + f,
-                    epochs=epochs,
-                    batch_size=batch_size,
-                    grad_accum=grad_accum,
-                    use_amp=use_amp,
-                    dual_train_views=dual_train_views,
-                    num_workers=num_workers,
-                    resume=resume,
-                    keep_best_ckpt=True,
+                    cw_flag=use_class_weight,
+                    keep_ckpt=True,
                 )
             )
         all_tables.append(summarize_cpl_runs(runs, "cv5", exp_name, exp_dir))
@@ -650,28 +899,36 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Chạy EngageCLIP + CPL (AAAI 2024) trên EngageNet.")
     parser.add_argument("--faces-root", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--mode", choices=["fast_frozen", "e2e_vplm"], default="fast_frozen")
+    parser.add_argument("--concepts-json", type=Path, default=None)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--fast-batch-size", type=int, default=128)
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--top-m-proto", type=int, default=1)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 2024])
     parser.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--use-class-weight", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
     df = run_engageclip_cpl_suite(
         faces_root=args.faces_root,
         out_root=args.out_dir,
+        mode=args.mode,
+        concepts_json=args.concepts_json,
         seeds=tuple(args.seeds),
         folds=tuple(args.folds),
         epochs=args.epochs,
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
+        fast_batch_size=args.fast_batch_size,
         top_k_concepts=args.top_k,
         top_m_proto=args.top_m_proto,
         use_amp=args.amp,
+        use_class_weight=args.use_class_weight,
         resume=args.resume,
     )
     print(df.to_string(index=False))

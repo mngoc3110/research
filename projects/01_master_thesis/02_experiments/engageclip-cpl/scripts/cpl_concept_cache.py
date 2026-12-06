@@ -131,9 +131,27 @@ STUDENT_ENGAGEMENT_CONCEPTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def get_flat_concept_list() -> list[tuple[str, str]]:
-    """Trả về danh sách `[(category, concept_phrase), ...]` cố định theo thứ tự chuẩn."""
-    items: list[tuple[str, str]] = []
+def get_flat_concept_list(concepts_json: Path | None = None) -> list[tuple[str, str]]:
+    """Trả về danh sách `[(category, concept_phrase), ...]` từ JSON lọc sẵn hoặc fallback mặc định."""
+    if concepts_json is not None:
+        raw = json.loads(Path(concepts_json).read_text(encoding="utf-8"))
+        items: list[tuple[str, str]] = []
+        if isinstance(raw, dict):
+            for cat, entries in raw.items():
+                for entry in entries:
+                    phrase = entry if isinstance(entry, str) else str(entry["phrase"])
+                    items.append((str(cat), phrase.strip()))
+        elif isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, str):
+                    items.append(("general", entry.strip()))
+                else:
+                    items.append((str(entry.get("region", "general")), str(entry["phrase"]).strip()))
+        else:
+            raise ValueError(f"Định dạng JSON concept không hợp lệ: {concepts_json}")
+        return items
+
+    items = []
     for cat, phrases in STUDENT_ENGAGEMENT_CONCEPTS.items():
         for p in phrases:
             items.append((cat, p))
@@ -243,6 +261,73 @@ def extract_frozen_clip_visual_features(
 
 
 @torch.no_grad()
+def extract_frozen_clip_multi_features(
+    clip_model: Any,
+    clip_ids: list[str],
+    faces_dir: Path,
+    device: torch.device,
+    batch_size: int = 16,
+    use_amp: bool = True,
+    num_workers: int = 0,
+) -> dict[str, dict[str, torch.Tensor]]:
+    """Trích 1 lần duy nhất cho toàn bộ clip (đúng Fig. 3c CPL khóa Visual Encoder):
+    - `clip_mean`: `(D',)` L2-normalized mean CLIP embedding (dùng cho Concept Cache & LaBo filtering)
+    - `frame_embs`: `(T, D')` float16 frame-level CLIP embeddings (dùng cho Temporal Head)
+    - `multi_level_vis`: `(Q_layers, D_vis)` float16 GAP đa tầng ViT (dùng cho Projector P)
+    """
+    ds = _ClipRawVisualDataset(clip_ids, faces_dir)
+    dl = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    visual = clip_model.visual.to(device).eval()
+    vision_width = int(visual.conv1.out_channels)
+    batch_first = bool(getattr(visual.transformer, "batch_first", True))
+
+    clip_mean_map: dict[str, torch.Tensor] = {}
+    frame_embs_map: dict[str, torch.Tensor] = {}
+    multi_level_map: dict[str, torch.Tensor] = {}
+
+    for batch_ids, frames in tqdm(dl, desc="Trích CLIP Frozen Multi-Level Features (1 lần)"):
+        B, T_len, C, H, W = frames.shape
+        x = frames.reshape(B * T_len, C, H, W).to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+            x_tok = visual.conv1(x)
+            x_tok = x_tok.reshape(B * T_len, vision_width, -1).permute(0, 2, 1)
+            cls_tok = visual.class_embedding.to(x_tok.dtype).view(1, 1, -1).expand(B * T_len, 1, -1)
+            x_tok = torch.cat([cls_tok, x_tok], dim=1)
+            x_tok = x_tok + visual.positional_embedding.to(x_tok.dtype).unsqueeze(0)
+            x_tok = visual.ln_pre(x_tok)
+
+            layer_gaps: list[torch.Tensor] = []
+            h = x_tok
+            for block in visual.transformer.resblocks:
+                h_in = h if batch_first else h.permute(1, 0, 2)
+                h_out = block(h_in)
+                h = h_out if batch_first else h_out.permute(1, 0, 2)
+                # GAP patch tokens qua không gian và thời gian -> (B, D_vis)
+                gap_q = h[:, 1:, :].float().mean(dim=1).reshape(B, T_len, vision_width).mean(dim=1)
+                layer_gaps.append(gap_q)
+
+            multi_vis = torch.stack(layer_gaps, dim=1)  # (B, Q, D_vis)
+            x_post = visual.ln_post(h[:, 0, :])
+            if visual.proj is not None:
+                fr_emb = x_post @ visual.proj.to(x_post.dtype)
+            else:
+                fr_emb = x_post
+
+        fr_emb = fr_emb.float().reshape(B, T_len, -1)
+        mean_vec = F.normalize(fr_emb.mean(dim=1), dim=-1)
+
+        fr_cpu = fr_emb.half().cpu()
+        mv_cpu = multi_vis.half().cpu()
+        mn_cpu = mean_vec.cpu()
+        for cid, fv, mv, mn in zip(batch_ids, fr_cpu, mv_cpu, mn_cpu):
+            frame_embs_map[cid] = fv
+            multi_level_map[cid] = mv
+            clip_mean_map[cid] = mn
+
+    return {"clip_mean": clip_mean_map, "frame_embs": frame_embs_map, "multi_level_vis": multi_level_map}
+
+
+@torch.no_grad()
 def build_visual_concept_cache(
     clip_model: Any,
     tokenizer: Any,
@@ -252,13 +337,14 @@ def build_visual_concept_cache(
     device: torch.device,
     top_k: int = 10,
     top_m_proto: int = 1,
-    prompt_prefix: str = "A close-up video frame of a student who is",
+    prompt_prefix: str = "A close-up video frame of a student",
+    concepts_json: Path | None = None,
     use_amp: bool = True,
     num_workers: int = 0,
     precomputed_visual: dict[str, torch.Tensor] | None = None,
 ) -> ConceptCacheArtifacts:
     """Thực hiện đúng Giai đoạn (a) & (b) của CPL (chỉ lập Key từ `train_clip_ids` để chống rò rỉ)."""
-    concept_pairs = get_flat_concept_list()
+    concept_pairs = get_flat_concept_list(concepts_json)
     categories = [c for c, _ in concept_pairs]
     concepts = [p for _, p in concept_pairs]
 

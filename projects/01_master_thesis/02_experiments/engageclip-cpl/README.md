@@ -1,42 +1,25 @@
-# EngageCLIP + Concept-Guided Prompt Learning (CPL) trên EngageNet
+# EngageCLIP + CPL (AAAI 2024) — Google Colab Ready Project
 
-Thư mục này tích hợp **nguyên khối CPL** (*Concept-Guided Prompt Learning*, Zhang et al., AAAI 2024) thay cho nhánh `Text Prompt Learner ([u_1..u_8]) + VTPLM` của **EngageCLIP** (Jiang et al., EAAI 2026), sử dụng chung dữ liệu khuôn mặt `engageclip_faces` đã cắt sẵn từ `engageclip-repro`.
+Project độc lập hoàn chỉnh tích hợp **nguyên khối CPL** (*Concept-Guided Prompt Learning*, Zhang et al., AAAI 2024) vào **EngageCLIP** trên EngageNet, kết hợp quy trình **tuyển chọn khái niệm 3 tầng theo LaBo/LF-CBM** (`select_concepts_labo.py`), sẵn sàng chạy trọn gói trên **Google Colab + Google Drive**.
 
-## Các thành phần chính
-- `scripts/cpl_concept_cache.py`: Từ điển **80 khái niệm hành vi học tập** (4 nhóm: `gaze_eyes`, `head_pose`, `facial_expression`, `learning_behavior`) + Giai đoạn (a) lập **Visual Concept Cache (Key–Value)** từ tập Train + Giai đoạn (b) truy vấn **Top-$K$ ($K=10$)** sinh câu *Concept-Guided Prompt* đọc hiểu được.
-- `scripts/engageclip_cpl_model.py`: Giữ nguyên 100% **Video Branch** của EngageCLIP (`CLIP ViT-B/32 + CTA/IIA + VPLM + Temporal Head`), thay nhánh Text bằng **Frozen CLIP Text Encoder + Multi-level Visual Projector $P$ (Transformer Decoder trên cả 12 tầng ViT) + Task Adapter $A$** ($\alpha_0 = \beta_0 = 10^{-4}$).
-- `scripts/train_engageclip_cpl.py`: Chạy đủ 2 giao thức (`Official 94/11/28` & `5-Fold CV 3:1:1`) + bảng Ablation CPL (`Base` → `+CGP` → `+CGP+P` → `+CGP+P+TA`), xuất đủ 6 thang đo và lưu `test_concept_explanations.json` cho từng mẫu Test.
+---
 
-## Cell chạy nhanh trên Kaggle (dùng chung Dataset `engageclip_faces`)
-```python
-!pip install open_clip_torch openpyxl
-from pathlib import Path
-import sys, torch
+## Cấu trúc project (`engageclip-cpl/`)
 
-REPO_DIR = Path("/kaggle/working/research")
-if not REPO_DIR.exists():
-    !git clone --depth 1 --filter=blob:none --sparse https://github.com/mngoc3110/research.git {REPO_DIR}
-    !git -C {REPO_DIR} sparse-checkout set projects/01_master_thesis/02_experiments/engageclip-cpl
-else:
-    !git -C {REPO_DIR} sparse-checkout add projects/01_master_thesis/02_experiments/engageclip-cpl
-    !git -C {REPO_DIR} pull
+- `notebooks/Colab_EngageCLIP_CPL.ipynb`: Notebook Colab 6 cell trọn gói (gắn Drive → nạp/cắt mặt MTCNN → trích feature 1 lần → lọc 3 tầng LaBo → train `fast_frozen` → ablation $I^* \in \{40, 60, 80, 100\}$ & xem giải thích).
+- `concepts_candidates_200.json`: 200 khái niệm ứng viên (50 câu × 4 trục giải phẫu khuôn mặt: `eyes_gaze`, `eyebrows`, `mouth_jaw`, `head_pose`, kèm ánh xạ FACS AU).
+- `scripts/prepare_faces_mtcnn.py`: Lấy mẫu `T=20` khung hình/clip (2 view lệch pha), cắt mặt MTCNN `224×224` gói JPEG nhanh và sinh cả 2 split `official_94_11_28.csv` & `cv5_3_1_1.csv`.
+- `scripts/select_concepts_labo.py`: Lọc 3 tầng chỉ trên tập **Train**:
+  1. Tầng 1 (*Observability*): loại mô tả ngoài khung mặt hoặc âm thanh/vi mô không nhìn thấy.
+  2. Tầng 2 (*Train-Only Grounding & Discriminability*): chấm `std`, `ANOVA F-score (p-value)`, `Mutual Information`.
+  3. Tầng 3 (*Deduplication & Stratified Coverage*): khử trùng lặp cosine CLIP ($\delta = 0{,}85$) và chọn đều Top-$m$ từng vùng mặt (`40 / 60 / 80 / 100`).
+- `scripts/cpl_concept_cache.py`: Trích `frozen_clip_features.pt` 1 lần (`clip_mean`, `frame_embs`, `multi_level_vis`) + dựng *Visual Concept Cache (Key–Value)* & truy vấn Top-10 khái niệm.
+- `scripts/engageclip_cpl_model.py`:
+  - `FrozenFastCLIPCPL` (`mode="fast_frozen"`): đúng Fig. 3(c) CPL khóa cả Visual & Text Encoder, train `Temporal Head + Multi-Level Projector P + Task Adapter A` (~1–2 phút/run trên Colab T4).
+  - `EngageCLIPCPL` (`mode="e2e_vplm"`): chạy End-to-End Video Branch (`ViT-B/32 + CTA/IIA + VPLM`) + CPL.
+- `scripts/train_engageclip_cpl.py`: Chạy đủ `Official 94/11/28 (3 seeds)`, `ClassWeight`, `CPL Ablation (Base → +CGP → +CGP+P → +CGP+P+TA)` và `5-Fold CV 3:1:1`, xuất 6 thang đo + `test_concept_explanations.json`.
 
-EXP_DIR = REPO_DIR / "projects/01_master_thesis/02_experiments/engageclip-cpl"
-sys.path.insert(0, str(EXP_DIR))
+---
 
-from scripts.train_engageclip_cpl import run_engageclip_cpl_suite
-
-df_cpl = run_engageclip_cpl_suite(
-    faces_root=Path("/kaggle/working/engageclip_faces"),  # Hoặc đường dẫn Kaggle Dataset đã lưu
-    out_root=Path("/kaggle/working/repro_engageclip_cpl"),
-    seeds=(42, 123, 2024),
-    folds=(0, 1, 2, 3, 4),
-    epochs=50,
-    batch_size=8,
-    grad_accum=4,
-    top_k_concepts=10,
-    use_amp=True,
-    resume=True,
-)
-display(df_cpl)
-```
+## Mở nhanh trên Google Colab
+Tải file [Colab_EngageCLIP_CPL.ipynb](notebooks/Colab_EngageCLIP_CPL.ipynb) lên Google Colab (hoặc mở từ GitHub trong `File -> Open notebook -> GitHub -> mngoc3110/research`), bật GPU (`T4` / `L4`) rồi chạy tuần tự 6 cell. Toàn bộ feature, bảng lọc khái niệm và kết quả được lưu thẳng vào Google Drive (`/content/drive/MyDrive/EngageCLIP_CPL/`).

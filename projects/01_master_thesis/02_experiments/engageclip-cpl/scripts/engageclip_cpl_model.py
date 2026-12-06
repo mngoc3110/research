@@ -105,6 +105,128 @@ class MultiLevelVisualProjector(nn.Module):
         return self.decoder(tgt=f_t, memory=memory)
 
 
+class CPLPredictionHead(nn.Module):
+    """Khối CPL Stage (c) dùng chung: Projector P + Task Adapter A + Cosine Similarity (Eq. 1–3)."""
+
+    def __init__(
+        self,
+        vision_width: int,
+        embed_dim: int,
+        num_classes: int,
+        use_projector: bool = True,
+        use_task_adapter: bool = True,
+        projector_heads: int = 8,
+        projector_layers: int = 1,
+        alpha_init: float = 1e-4,
+        beta_init: float = 1e-4,
+        temperature: float = 0.01,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if use_projector:
+            self.projector = MultiLevelVisualProjector(
+                vision_width=vision_width,
+                embed_dim=embed_dim,
+                num_heads=projector_heads,
+                num_layers=projector_layers,
+                dropout=dropout,
+            )
+            self.alpha = nn.Parameter(torch.full((embed_dim,), float(alpha_init)))
+        else:
+            self.projector = None
+            self.alpha = None
+
+        if use_task_adapter:
+            self.task_adapter = nn.Parameter(torch.empty(num_classes, embed_dim))
+            nn.init.normal_(self.task_adapter, std=0.02)
+            self.beta = nn.Parameter(torch.full((embed_dim,), float(beta_init)))
+        else:
+            self.task_adapter = None
+            self.beta = None
+
+        self.temperature = float(temperature)
+
+    def forward(
+        self,
+        video_emb: torch.Tensor,
+        f_t: torch.Tensor,
+        multi_level_vis: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        f_t_tilde = f_t
+        if self.projector is not None and self.alpha is not None:
+            f_tv = self.projector(f_t, multi_level_vis)
+            f_t_tilde = f_t_tilde + self.alpha * f_tv
+        if self.task_adapter is not None and self.beta is not None:
+            f_t_tilde = f_t_tilde + self.beta * self.task_adapter.unsqueeze(0)
+
+        v_norm = F.normalize(video_emb, dim=-1)
+        t_norm = F.normalize(f_t_tilde, dim=-1)
+        cos_sim = torch.einsum("bd,bkd->bk", v_norm, t_norm)
+        logits = cos_sim / self.temperature
+        return {"logits": logits, "cos_sim": cos_sim, "video_emb": v_norm, "text_emb": t_norm}
+
+
+class FrozenFastCLIPCPL(nn.Module):
+    """Chế độ siêu nhanh cho Colab (đúng Fig. 3c CPL khóa cả Visual & Text Encoder):
+    nhận đặc trưng trích sẵn `frame_embs (B, T, D')`, `multi_level_vis (B, Q, D_vis)`, `text_features (B, K, D')`
+    và chỉ huấn luyện `Temporal Head + Projector P + Task Adapter A` (~1–2 phút / 50 epoch).
+    """
+
+    def __init__(self, cfg: EngageCLIPCPLConfig, vision_width: int = 768, embed_dim: int = 512) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.vision_width = vision_width
+        self.embed_dim = embed_dim
+        self.num_classes = len(cfg.class_names)
+
+        if cfg.use_temporal:
+            self.temporal_pos_embed = nn.Parameter(torch.zeros(1, cfg.num_frames, embed_dim))
+            nn.init.normal_(self.temporal_pos_embed, std=0.02)
+            enc_layer = nn.TransformerEncoderLayer(
+                d_model=embed_dim,
+                nhead=cfg.temporal_heads,
+                dim_feedforward=embed_dim * 4,
+                dropout=cfg.dropout,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.temporal_head = nn.TransformerEncoder(enc_layer, num_layers=1, enable_nested_tensor=False)
+        else:
+            self.temporal_pos_embed = None
+            self.temporal_head = None
+
+        self.cpl_head = CPLPredictionHead(
+            vision_width=vision_width,
+            embed_dim=embed_dim,
+            num_classes=self.num_classes,
+            use_projector=cfg.use_projector,
+            use_task_adapter=cfg.use_task_adapter,
+            projector_heads=cfg.projector_heads,
+            projector_layers=cfg.projector_layers,
+            alpha_init=cfg.alpha_init,
+            beta_init=cfg.beta_init,
+            temperature=cfg.temperature,
+            dropout=cfg.dropout,
+        )
+
+    def forward(
+        self,
+        frame_embs: torch.Tensor,
+        multi_level_vis: torch.Tensor,
+        text_features: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        B, T_len, _ = frame_embs.shape
+        x = frame_embs.float()
+        if self.temporal_head is not None and self.temporal_pos_embed is not None:
+            x = self.temporal_head(x + self.temporal_pos_embed[:, :T_len, :])
+        video_emb = x.mean(dim=1)
+        return self.cpl_head(video_emb, text_features.to(video_emb.dtype), multi_level_vis.to(video_emb.dtype))
+
+    def count_trainable_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+
 class EngageCLIPCPL(nn.Module):
     """EngageCLIP Video Branch kết hợp nguyên khối Concept-Guided Prompt Learning (CPL)."""
 
@@ -185,29 +307,20 @@ class EngageCLIPCPL(nn.Module):
         else:
             self.global_prompts = None
 
-        # 3. CPL Stage (c): Multi-level Visual Projector P + Task Adapter A (Eq. 1–2)
-        if cfg.use_projector:
-            self.projector = MultiLevelVisualProjector(
-                vision_width=self.vision_width,
-                embed_dim=self.embed_dim,
-                num_heads=cfg.projector_heads,
-                num_layers=cfg.projector_layers,
-                dropout=cfg.dropout,
-            )
-            self.alpha = nn.Parameter(torch.full((self.embed_dim,), float(cfg.alpha_init)))
-        else:
-            self.projector = None
-            self.alpha = None
-
-        if cfg.use_task_adapter:
-            self.task_adapter = nn.Parameter(torch.empty(self.num_classes, self.embed_dim))
-            nn.init.normal_(self.task_adapter, std=0.02)
-            self.beta = nn.Parameter(torch.full((self.embed_dim,), float(cfg.beta_init)))
-        else:
-            self.task_adapter = None
-            self.beta = None
-
-        self.temperature = float(cfg.temperature)
+        # 3. CPL Stage (c): Multi-level Visual Projector P + Task Adapter A (Eq. 1–3)
+        self.cpl_head = CPLPredictionHead(
+            vision_width=self.vision_width,
+            embed_dim=self.embed_dim,
+            num_classes=self.num_classes,
+            use_projector=cfg.use_projector,
+            use_task_adapter=cfg.use_task_adapter,
+            projector_heads=cfg.projector_heads,
+            projector_layers=cfg.projector_layers,
+            alpha_init=cfg.alpha_init,
+            beta_init=cfg.beta_init,
+            temperature=cfg.temperature,
+            dropout=cfg.dropout,
+        )
 
     def _run_resblock_attn(self, block: nn.Module, x_nld: torch.Tensor) -> torch.Tensor:
         batch_first = bool(getattr(self.visual.transformer, "batch_first", True))
@@ -336,19 +449,8 @@ class EngageCLIPCPL(nn.Module):
         else:
             f_t = text_features.to(device=frames.device, dtype=video_emb.dtype)
 
-        # CPL Eq. 2: f_t_tilde = f_t + alpha * P(f_t, E_hat) + beta * A
-        f_t_tilde = f_t
-        if self.projector is not None and self.alpha is not None:
-            f_tv = self.projector(f_t, multi_level_vis)
-            f_t_tilde = f_t_tilde + self.alpha * f_tv
-        if self.task_adapter is not None and self.beta is not None:
-            f_t_tilde = f_t_tilde + self.beta * self.task_adapter.unsqueeze(0)
-
-        v_norm = F.normalize(video_emb, dim=-1)
-        t_norm = F.normalize(f_t_tilde, dim=-1)
-        cos_sim = torch.einsum("bd,bkd->bk", v_norm, t_norm)
-        logits = cos_sim / self.temperature
-        return {"logits": logits, "cos_sim": cos_sim, "video_emb": v_norm, "text_emb": t_norm}
+        # CPL Eq. 2–3 dùng chung CPLPredictionHead
+        return self.cpl_head(video_emb, f_t, multi_level_vis)
 
     def get_optimizer_param_groups(
         self,
