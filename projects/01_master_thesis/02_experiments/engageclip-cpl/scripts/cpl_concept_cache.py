@@ -9,8 +9,8 @@ Thực hiện đúng Giai đoạn (a) & (b) của CPL (Zhang et al., AAAI 2024, 
       3. Chọn Key khớp nhất cho mỗi khái niệm $\psi_i$ (mặc định `top_m=1` đúng nguyên bản CPL; hỗ trợ `top_m>1` để ablation).
   - Giai đoạn (b) Concept-Guided Prompting:
       1. Dùng đặc trưng video query so khớp cosine với Keys trong Cache.
-      2. Chọn Top-$K$ khái niệm ($K=10$ theo Table 5 CPL) làm Values ghép thành prompt tự nhiên:
-         `"A facial sequence showing {c_1}, ..., {c_K} of a {class} student."`
+      2. Chọn Top-$K$ khái niệm (mặc định $K=6$ để vừa trọn 77 token CLIP) đặt tên lớp lên đầu:
+         `"A facial sequence of a {class} student showing {c_1}, ..., {c_K}."`
 """
 from __future__ import annotations
 
@@ -172,7 +172,8 @@ class ConceptCacheArtifacts:
 
     def build_prompt_for_indices(self, idxs: list[int], class_name: str) -> str:
         phrases = ", ".join(self.concepts[i] for i in idxs)
-        return f"A facial sequence showing {phrases} of a {class_name} student."
+        # Đặt class_name lên đầu để bộ tokenize 77-token của CLIP không bao giờ cắt mất nhãn lớp
+        return f"A facial sequence of a {class_name} student showing {phrases}."
 
     def build_prompt_texts_for_clip(self, clip_id: str, class_names: tuple[str, ...]) -> list[str]:
         idxs = self.clip_topk_indices[clip_id]

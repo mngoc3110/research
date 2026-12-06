@@ -210,8 +210,8 @@ def train_one_fast_frozen_run(
     seed: int,
     epochs: int = 50,
     batch_size: int = 128,
-    lr: float = 1e-3,
-    weight_decay: float = 1e-4,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-2,
     use_class_weight: bool = False,
     keep_best_ckpt: bool = False,
 ) -> dict[str, Any]:
@@ -242,9 +242,9 @@ def train_one_fast_frozen_run(
     if use_class_weight:
         counts = np.bincount(df_train["label_id"].to_numpy(), minlength=4).astype(np.float64)
         weights = counts.sum() / (4.0 * np.maximum(counts, 1.0))
-        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device))
+        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device), label_smoothing=0.05)
     else:
-        criterion = nn.CrossEntropyLoss()
+        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
     # Đúng optimizer AdamW + CosineAnnealingLR trong Implementation Details (tr. 6) bài CPL
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
@@ -263,9 +263,15 @@ def train_one_fast_frozen_run(
         n_steps = 0
         for f_embs, m_vis, t_feats, targets, _ in dl_tr:
             optimizer.zero_grad(set_to_none=True)
+            f_in = f_embs.to(device, non_blocking=True).float()
+            m_in = m_vis.to(device, non_blocking=True).float()
+            # Feature augmentation nhẹ (frame dropout + jitter) chống overfit trên đặc trưng đóng băng
+            keep_mask = (torch.rand(f_in.shape[0], f_in.shape[1], 1, device=device) > 0.10).float()
+            f_in = f_in * keep_mask + 0.01 * torch.randn_like(f_in)
+            m_in = m_in + 0.01 * torch.randn_like(m_in)
             out = model(
-                f_embs.to(device, non_blocking=True),
-                m_vis.to(device, non_blocking=True),
+                f_in,
+                m_in,
                 t_feats.to(device, non_blocking=True),
             )
             loss = criterion(out["logits"], targets.to(device, non_blocking=True))
@@ -472,9 +478,9 @@ def train_one_cpl_run(
     if use_class_weight:
         counts = np.bincount(df_train["label_id"].to_numpy(), minlength=4).astype(np.float64)
         weights = counts.sum() / (4.0 * np.maximum(counts, 1.0))
-        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device))
+        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device), label_smoothing=0.05)
     else:
-        criterion = nn.CrossEntropyLoss()
+        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
     param_groups = model.get_optimizer_param_groups(
         lr_vision=lr_vision, lr_temporal=lr_temporal, lr_cpl=lr_cpl, weight_decay=weight_decay

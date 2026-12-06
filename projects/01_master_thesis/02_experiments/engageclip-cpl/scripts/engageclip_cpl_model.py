@@ -9,7 +9,7 @@ nhánh `Text Prompt Learner ([u_1..u_8]) + VTPLM` bằng nguyên khối CPL:
        - Temporal Head (1-L Transformer) + AvgPool -> vector video `v` (Eq. 4)
        - Đồng thời thu thập đặc trưng đa tầng `E_hat(V)` từ tất cả `Q=12` tầng ViT (GAP không gian + thời gian).
   2. CPL Branch (thay cho CoOp-style Text Prompt Learner + VTPLM):
-       - Concept-Guided Prompting (Stage b): "A facial sequence showing {Top-K concepts} of a {class} student."
+       - Concept-Guided Prompting (Stage b): "A facial sequence of a {class} student showing {Top-K concepts}."
        - Frozen CLIP Text Encoder (đóng băng 100%, không còn vector ẩn `[u_1..u_8]`) -> `f_t` (B, 4, D').
        - Multi-level Visual Projector `P` (Transformer Decoder, CPL Eq. 1): `f_tv = P(f_t, E_hat(V))`.
        - Task Adapter `A` + Residual Scaling (CPL Eq. 2): `f_t_tilde = f_t + alpha * f_tv + beta * A` (alpha_0=beta_0=1e-4).
@@ -45,14 +45,14 @@ class EngageCLIPCPLConfig:
     use_cgp: bool = True              # True = prompt có Top-K concept; False = "A facial sequence of a {class} student."
     use_projector: bool = True        # P (Transformer Decoder)
     use_task_adapter: bool = True     # A (Task Adapter)
-    top_k_concepts: int = 10          # K = 10 (Table 5 CPL)
+    top_k_concepts: int = 6           # K = 6 vừa trọn 77 token CLIP với cụm từ FACS 7-9 từ
     projector_layers: int = 1
     projector_heads: int = 8
     alpha_init: float = 1e-4          # CPL Eq. 2 (khởi tạo nhỏ giữ nguyên tri thức ngôn ngữ CLIP)
     beta_init: float = 1e-4           # CPL Eq. 2
-    temperature: float = 0.01         # tau
+    temperature: float = 0.03         # tau (tránh bão hòa logit quá gắt trên feature đóng băng)
     temporal_heads: int = 8
-    dropout: float = 0.1
+    dropout: float = 0.25
     class_names: tuple[str, ...] = ENGAGENET_CLASS_NAMES
 
 
