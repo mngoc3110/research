@@ -153,7 +153,7 @@ class FrozenFeatureCPLDataset(Dataset):
         self.frame_embs_map = frame_embs_map
         self.multi_level_map = multi_level_map
         self.text_feat_map = text_feat_map
-        for row in df.itertuples(index=False):
+        for row in tqdm(df.itertuples(index=False), total=len(df), desc="Index Frozen Features", leave=False):
             cid = row.clip_id
             if cid in frame_embs_map and cid in multi_level_map and cid in text_feat_map:
                 self.samples.append((cid, int(row.label_id)))
@@ -355,7 +355,12 @@ class EngageCLIPCPLDataset(Dataset):
         self.text_feat_map = text_feat_map
         self.samples: list[tuple[str, int, str]] = []
 
-        for row in df.itertuples(index=False):
+        for row in tqdm(
+            df.itertuples(index=False),
+            total=len(df),
+            desc=f"Kiểm tra .npz ({'train' if is_train else 'eval'})",
+            leave=False,
+        ):
             npz_path = faces_dir / f"{row.clip_id}.npz"
             if not npz_path.is_file() or row.clip_id not in text_feat_map:
                 continue
@@ -464,6 +469,8 @@ def train_one_cpl_run(
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    prep_bar = tqdm(total=3, desc=f"[{run_name}] Chuẩn bị Dataset / CLIP / Checkpoint", leave=False)
+    prep_bar.set_postfix_str("1/3 Quét dataset")
     ds_train = EngageCLIPCPLDataset(df_train, faces_dir, text_feat_map, is_train=True, dual_train_views=dual_train_views)
     ds_val = EngageCLIPCPLDataset(df_val, faces_dir, text_feat_map, is_train=False, dual_train_views=False)
     ds_test = EngageCLIPCPLDataset(df_test, faces_dir, text_feat_map, is_train=False, dual_train_views=False)
@@ -471,9 +478,12 @@ def train_one_cpl_run(
     dl_train = DataLoader(ds_train, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, drop_last=len(ds_train) >= batch_size)
     dl_val = DataLoader(ds_val, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
     dl_test = DataLoader(ds_test, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    prep_bar.update(1)
 
+    prep_bar.set_postfix_str("2/3 Tải & nạp CLIP ViT-B/32")
     model = EngageCLIPCPL(cfg).to(device)
     trainable_params = model.count_trainable_parameters()
+    prep_bar.update(1)
 
     if use_class_weight:
         counts = np.bincount(df_train["label_id"].to_numpy(), minlength=4).astype(np.float64)
@@ -496,6 +506,7 @@ def train_one_cpl_run(
     best_epoch = 0
     history: list[dict[str, Any]] = []
 
+    prep_bar.set_postfix_str("3/3 Kiểm tra checkpoint resume")
     if resume and last_ckpt.is_file():
         ckpt = torch.load(last_ckpt, map_location=device)
         model.load_state_dict(ckpt["model"], strict=False)
@@ -507,7 +518,12 @@ def train_one_cpl_run(
         best_val_acc = float(ckpt.get("best_val_acc", -1.0))
         best_epoch = int(ckpt.get("best_epoch", 0))
         history = list(ckpt.get("history", []))
+        prep_bar.update(1)
+        prep_bar.close()
         print(f"[Resume] {run_name}: tiếp tục từ epoch {start_epoch}/{epochs}")
+    else:
+        prep_bar.update(1)
+        prep_bar.close()
 
     t0 = time.time()
     for epoch in range(start_epoch, epochs + 1):
@@ -705,13 +721,17 @@ def run_engageclip_cpl_suite(
     out_root.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    init_bar = tqdm(total=2, desc="Nạp CLIP ViT-B/32 & Feature Cache", leave=False)
+    init_bar.set_postfix_str("1/2 Nạp CLIP ViT-B/32")
     clip_model, _, _ = open_clip.create_model_and_transforms(
         "ViT-B-32", pretrained="openai", force_quick_gelu=True
     )
     tokenizer = open_clip.get_tokenizer("ViT-B-32")
+    init_bar.update(1)
 
+    init_bar.set_postfix_str("2/2 Đọc/trích frozen_clip_features.pt")
     df_off = pd.read_csv(splits_dir / "official_94_11_28.csv")
-    all_cids = [cid for cid in df_off["clip_id"].tolist() if (faces_dir / f"{cid}.npz").is_file()]
+    all_cids = [cid for cid in tqdm(df_off["clip_id"].tolist(), desc="Kiểm tra .npz", leave=False) if (faces_dir / f"{cid}.npz").is_file()]
     feat_cache_path = Path(feat_cache_path) if feat_cache_path is not None else (out_root / "frozen_clip_features.pt")
     if resume and feat_cache_path.is_file():
         feat_bundle = torch.load(feat_cache_path, map_location="cpu", weights_only=False)
@@ -721,6 +741,8 @@ def run_engageclip_cpl_suite(
             clip_model=clip_model, clip_ids=all_cids, faces_dir=faces_dir, device=device, use_amp=use_amp, num_workers=num_workers
         )
         torch.save(feat_bundle, feat_cache_path)
+    init_bar.update(1)
+    init_bar.close()
     precomputed_vis = feat_bundle["clip_mean"]
 
     all_tables: list[pd.DataFrame] = []

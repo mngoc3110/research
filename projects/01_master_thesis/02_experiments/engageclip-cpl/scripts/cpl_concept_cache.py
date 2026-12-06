@@ -1,7 +1,7 @@
 """Từ điển khái niệm hành vi học tập (Concept Bank) & bộ dựng Visual Concept Cache theo CPL (AAAI 2024).
 
 Thực hiện đúng Giai đoạn (a) & (b) của CPL (Zhang et al., AAAI 2024, Fig. 3a–3b) cho video khuôn mặt EngageNet:
-  - Từ điển khái niệm $\Psi_t$ (~80 khái niệm tường minh) chia theo 4 nhóm quan sát được
+  - Từ điển khái niệm Psi_t (~80 khái niệm tường minh) chia theo 4 nhóm quan sát được
     trên chuỗi ảnh khuôn mặt (Gaze/Eyes, Head Pose, Facial Expression/FACS, Learning Behavior).
   - Giai đoạn (a) Visual Concept Cache (chỉ chạy trên tập Train của split/fold để tránh rò rỉ dữ liệu):
       1. Đưa mỗi khái niệm qua mẫu `"A close-up video frame of a student who is {concept}."` vào Frozen CLIP Text Encoder -> $c_t^i$.
@@ -358,7 +358,11 @@ def build_visual_concept_cache(
     c_embs = F.normalize(c_embs.float(), dim=-1).cpu()  # (I, D')
 
     # 2. Lấy đặc trưng CLIP visual đóng băng cho toàn bộ clip trong split
-    all_clip_ids = [cid for cid in df_all["clip_id"].tolist() if (faces_dir / f"{cid}.npz").is_file()]
+    all_clip_ids = [
+        cid
+        for cid in tqdm(df_all["clip_id"].tolist(), desc="Kiểm tra .npz (Concept Cache)", leave=False)
+        if (faces_dir / f"{cid}.npz").is_file()
+    ]
     if precomputed_visual is not None and all(cid in precomputed_visual for cid in all_clip_ids):
         vis_map = precomputed_visual
     else:

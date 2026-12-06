@@ -112,7 +112,12 @@ class EngageFaceDataset(Dataset):
         self.is_train = is_train
         self.samples: list[tuple[str, int, str]] = []
 
-        for row in df.itertuples(index=False):
+        for row in tqdm(
+            df.itertuples(index=False),
+            total=len(df),
+            desc=f"Kiểm tra .npz ({'train' if is_train else 'eval'})",
+            leave=False,
+        ):
             npz_path = faces_dir / f"{row.clip_id}.npz"
             if not npz_path.is_file():
                 continue
@@ -211,6 +216,8 @@ def train_one_run(
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    prep_bar = tqdm(total=3, desc=f"[{run_name}] Chuẩn bị Dataset / CLIP / Checkpoint", leave=False)
+    prep_bar.set_postfix_str("1/3 Quét dataset")
     ds_train = EngageFaceDataset(df_train, faces_dir, is_train=True, dual_train_views=dual_train_views)
     ds_val = EngageFaceDataset(df_val, faces_dir, is_train=False, dual_train_views=False)
     ds_test = EngageFaceDataset(df_test, faces_dir, is_train=False, dual_train_views=False)
@@ -225,9 +232,12 @@ def train_one_run(
     )
     dl_val = DataLoader(ds_val, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
     dl_test = DataLoader(ds_test, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    prep_bar.update(1)
 
+    prep_bar.set_postfix_str("2/3 Tải & nạp CLIP ViT-B/32")
     model = EngageCLIP(cfg).to(device)
     trainable_params = model.count_trainable_parameters()
+    prep_bar.update(1)
 
     # Tùy chọn class_weight (mặc định False đúng bài gốc EngageCLIP)
     if use_class_weight:
@@ -251,6 +261,7 @@ def train_one_run(
     best_epoch = 0
     history: list[dict[str, Any]] = []
 
+    prep_bar.set_postfix_str("3/3 Kiểm tra checkpoint resume")
     if resume and last_ckpt.is_file():
         ckpt = torch.load(last_ckpt, map_location=device)
         model.load_state_dict(ckpt["model"], strict=False)
@@ -262,7 +273,12 @@ def train_one_run(
         best_val_acc = float(ckpt.get("best_val_acc", -1.0))
         best_epoch = int(ckpt.get("best_epoch", 0))
         history = list(ckpt.get("history", []))
+        prep_bar.update(1)
+        prep_bar.close()
         print(f"[Resume] {run_name}: tiếp tục từ epoch {start_epoch}/{epochs} (best val acc={best_val_acc:.2f}% @ ep {best_epoch})")
+    else:
+        prep_bar.update(1)
+        prep_bar.close()
 
     t0 = time.time()
     for epoch in range(start_epoch, epochs + 1):
