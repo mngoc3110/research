@@ -6,7 +6,7 @@ Project độc lập hoàn chỉnh tích hợp **nguyên khối CPL** (*Concept-
 
 ## Cấu trúc project (`engageclip-cpl/`)
 
-- `notebooks/Colab_EngageCLIP_CPL.ipynb`: Notebook Colab 6 cell trọn gói (gắn Drive → nạp/cắt mặt MTCNN → trích feature 1 lần → lọc 3 tầng LaBo → train `fast_frozen` → ablation $I^* \in \{40, 60, 80, 100\}$ & xem giải thích).
+- `notebooks/Colab_EngageCLIP_CPL.ipynb`: Notebook Colab 7 cell code trọn gói (gắn Drive → nạp/cắt mặt MTCNN → trích feature 1 lần → lọc 3 tầng LaBo → train `fast_frozen` → ablation $I^* \in \{40, 60, 80, 100\}$ → Cell 7 train End-to-End `e2e_vplm`).
 - `concepts_candidates_200.json`: 200 khái niệm ứng viên (50 câu × 4 trục giải phẫu khuôn mặt: `eyes_gaze`, `eyebrows`, `mouth_jaw`, `head_pose`, kèm ánh xạ FACS AU).
 - `scripts/prepare_faces_mtcnn.py`: Lấy mẫu `T=20` khung hình/clip (2 view lệch pha), cắt mặt MTCNN `224×224` gói JPEG nhanh và sinh cả 2 split `official_94_11_28.csv` & `cv5_3_1_1.csv`.
 - `scripts/select_concepts_labo.py`: Lọc 3 tầng chỉ trên tập **Train**:
