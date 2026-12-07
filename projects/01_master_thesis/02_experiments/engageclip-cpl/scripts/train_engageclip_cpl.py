@@ -840,6 +840,8 @@ def run_engageclip_cpl_suite(
     run_cv5_full: bool = True,
     run_cpl_ablation: bool = True,
     run_official_cw: bool = True,
+    cv5_concepts_dir: Path | None = None,
+    concept_bank_size: int = 80,
 ) -> pd.DataFrame:
     """Chạy đầy đủ EngageCLIP + CPL (Official + CV5 + Ablation Table 4 CPL).
 
@@ -880,8 +882,15 @@ def run_engageclip_cpl_suite(
 
     all_tables: list[pd.DataFrame] = []
 
-    def _get_cache_and_tf(tag: str, df_split: pd.DataFrame, train_cids: list[str], use_cgp: bool):
-        c_suffix = Path(concepts_json).stem if concepts_json is not None else "default80"
+    def _get_cache_and_tf(
+        tag: str,
+        df_split: pd.DataFrame,
+        train_cids: list[str],
+        use_cgp: bool,
+        concepts_override: Path | None = None,
+    ):
+        active_concepts = concepts_override if concepts_override is not None else concepts_json
+        c_suffix = Path(active_concepts).stem if active_concepts is not None else "default80"
         cpath = out_root / "caches" / f"{tag}_{c_suffix}_centered_k{top_k_concepts}_m{top_m_proto}_cache.pt"
         if resume and cpath.is_file():
             cache = ConceptCacheArtifacts.load(cpath)
@@ -895,7 +904,7 @@ def run_engageclip_cpl_suite(
                 device=device,
                 top_k=top_k_concepts,
                 top_m_proto=top_m_proto,
-                concepts_json=concepts_json,
+                concepts_json=active_concepts,
                 use_amp=use_amp,
                 num_workers=num_workers,
                 precomputed_visual=precomputed_vis,
@@ -1033,7 +1042,18 @@ def run_engageclip_cpl_suite(
             df_tr = df_cv[df_cv[col] == "Train"].reset_index(drop=True)
             df_va = df_cv[df_cv[col] == "Validation"].reset_index(drop=True)
             df_te = df_cv[df_cv[col] == "Test"].reset_index(drop=True)
-            cache_f, tf_f = _get_cache_and_tf(f"cv5_fold{f}", df_cv, df_tr["clip_id"].tolist(), use_cgp=True)
+            fold_concepts = None
+            if cv5_concepts_dir is not None:
+                cand = Path(cv5_concepts_dir) / f"fold_{f}" / f"concepts_selected_{concept_bank_size}.json"
+                if cand.is_file():
+                    fold_concepts = cand
+            cache_f, tf_f = _get_cache_and_tf(
+                f"cv5_fold{f}",
+                df_cv,
+                df_tr["clip_id"].tolist(),
+                use_cgp=True,
+                concepts_override=fold_concepts,
+            )
             runs.append(
                 _dispatch_run(
                     run_name=f"{exp_name}_f{f}",

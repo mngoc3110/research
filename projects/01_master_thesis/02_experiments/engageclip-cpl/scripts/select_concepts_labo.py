@@ -246,10 +246,10 @@ def run_select_concepts(
     per_region_sizes: tuple[int, ...] = (10, 15, 20, 25),
     backbone: str = "ViT-B-32",
     pretrained: str = "openai",
+    clip_model: Any | None = None,
+    tokenizer: Any | None = None,
 ) -> dict[str, Any]:
     """Chạy trọn quy trình lọc 3 tầng LaBo trên chỉ tập Train và lưu báo cáo + JSON các kích thước I*."""
-    import open_clip
-
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_candidates = load_candidate_bank(candidates_path)
     stage1_kept, stage1_dropped = filter_stage1_observability(raw_candidates)
@@ -270,10 +270,13 @@ def run_select_concepts(
     train_labels = np.asarray(train_lbls, dtype=np.int64)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    clip_model, _, _ = open_clip.create_model_and_transforms(
-        backbone, pretrained=pretrained, force_quick_gelu=(pretrained == "openai")
-    )
-    tokenizer = open_clip.get_tokenizer(backbone)
+    if clip_model is None or tokenizer is None:
+        import open_clip
+
+        clip_model, _, _ = open_clip.create_model_and_transforms(
+            backbone, pretrained=pretrained, force_quick_gelu=(pretrained == "openai")
+        )
+        tokenizer = open_clip.get_tokenizer(backbone)
 
     df_scores, t_embs = score_concepts_on_train(
         concepts=stage1_kept,
