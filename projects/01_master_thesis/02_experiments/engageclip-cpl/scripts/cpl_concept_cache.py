@@ -376,26 +376,58 @@ def build_visual_concept_cache(
         )
 
     # 3. Giai đoạn (a): Chỉ duyệt các mẫu TRAIN để tìm Key khớp nhất cho mỗi khái niệm (CPL Fig. 3a)
+    # Trừ trung bình miền khuôn mặt Train (domain mean-centering) + khử hubness cột để tránh mọi clip
+    # truy vấn trùng về một vài "hub" ngoại lệ trong tập Train.
     valid_train_ids = [cid for cid in train_clip_ids if cid in vis_map]
-    train_mat = torch.stack([vis_map[cid] for cid in valid_train_ids], dim=0)  # (N_tr, D')
-    sim_concept_train = c_embs @ train_mat.T  # (I, N_tr)
+    train_mat = torch.stack([vis_map[cid] for cid in valid_train_ids], dim=0).float()  # (N_tr, D')
+
+    v_mean = train_mat.mean(dim=0, keepdim=True) if train_mat.shape[0] > 1 else torch.zeros_like(train_mat[:1])
+
+    def _center_vis(v: torch.Tensor) -> torch.Tensor:
+        vf = v.float()
+        mean_ref = v_mean.squeeze(0) if vf.ndim == 1 else v_mean
+        centered = vf - mean_ref
+        norms = centered.norm(dim=-1, keepdim=True)
+        fallback = F.normalize(vf, dim=-1)
+        normalized = centered / norms.clamp_min(1e-6)
+        return torch.where(norms > 1e-6, normalized, fallback)
+
+    train_centered = _center_vis(train_mat)  # (N_tr, D')
+    if c_embs.shape[0] > 1:
+        c_shifted = c_embs.float() - c_embs.float().mean(dim=0, keepdim=True)
+        c_norms = c_shifted.norm(dim=-1, keepdim=True)
+        c_centered = torch.where(c_norms > 1e-6, c_shifted / c_norms.clamp_min(1e-6), c_embs.float())
+    else:
+        c_centered = c_embs.float()
+
+    sim_raw = c_centered @ train_centered.T  # (I, N_tr)
+    sim_concept_train = sim_raw - sim_raw.mean(dim=0, keepdim=True) if sim_raw.shape[0] > 1 else sim_raw
 
     top_m = max(1, min(int(top_m_proto), len(valid_train_ids)))
     if top_m == 1:
         best_idx = sim_concept_train.argmax(dim=1)  # (I,)
-        key_features = train_mat[best_idx]          # (I, D')
+        key_features = train_centered[best_idx]     # (I, D')
     else:
         _, topm_idx = torch.topk(sim_concept_train, k=top_m, dim=1)  # (I, M)
-        key_features = F.normalize(train_mat[topm_idx].mean(dim=1), dim=-1)
+        key_features = F.normalize(train_centered[topm_idx].mean(dim=1), dim=-1)
 
-    # 4. Giai đoạn (b): Truy vấn Top-K Keys cho từng clip -> danh sách khái niệm (CPL Fig. 3b)
+    # 4. Giai đoạn (b): Truy vấn Top-K Keys bằng Z-score hiệu chuẩn trên Train (CPL Fig. 3b)
+    if len(valid_train_ids) > 1:
+        train_key_sims = key_features @ train_centered.T  # (I, N_tr)
+        key_mu = train_key_sims.mean(dim=1)
+        key_std = train_key_sims.std(dim=1, unbiased=False).clamp_min(1e-5)
+    else:
+        key_mu = torch.zeros(len(concepts), dtype=torch.float32)
+        key_std = torch.ones(len(concepts), dtype=torch.float32)
+
     k_sel = max(1, min(int(top_k), len(concepts)))
     clip_topk_indices: dict[str, list[int]] = {}
     clip_topk_scores: dict[str, list[float]] = {}
     for cid in tqdm(all_clip_ids, desc=f"Truy vấn Top-{k_sel} Concepts (CPL Cache)", leave=False):
-        q = vis_map[cid]
-        scores = key_features @ q  # (I,)
-        vals, idxs = torch.topk(scores, k=k_sel)
+        q_hat = _center_vis(vis_map[cid])
+        raw_sim = key_features @ q_hat  # (I,)
+        z_scores = (raw_sim - key_mu) / key_std
+        vals, idxs = torch.topk(z_scores, k=k_sel)
         clip_topk_indices[cid] = [int(i) for i in idxs.tolist()]
         clip_topk_scores[cid] = [round(float(v), 5) for v in vals.tolist()]
 

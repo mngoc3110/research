@@ -50,9 +50,10 @@ class EngageCLIPCPLConfig:
     projector_heads: int = 8
     alpha_init: float = 1e-4          # CPL Eq. 2 (khởi tạo nhỏ giữ nguyên tri thức ngôn ngữ CLIP)
     beta_init: float = 1e-4           # CPL Eq. 2
-    temperature: float = 0.03         # tau (tránh bão hòa logit quá gắt trên feature đóng băng)
+    temperature: float = 0.01         # tau = 0.01 khớp EngageCLIP Sec 4.3 & CPL Eq. 3
     temporal_heads: int = 8
-    dropout: float = 0.25
+    dropout: float = 0.1              # Giữ nguyên Video Branch (CTA, TemporalHead) y hệt EngageCLIP gốc
+    cpl_dropout: float = 0.2          # Dropout riêng cho CPL Projector P
     class_names: tuple[str, ...] = ENGAGENET_CLASS_NAMES
 
 
@@ -152,9 +153,11 @@ class CPLPredictionHead(nn.Module):
         f_t: torch.Tensor,
         multi_level_vis: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        f_t_tilde = f_t
+        # Chuẩn hóa f_t về vector đơn vị trước khi chiếu và cộng residual (đúng quy mô Eq. 1–2 CPL)
+        f_t_unit = F.normalize(f_t.float(), dim=-1).to(f_t.dtype)
+        f_t_tilde = f_t_unit
         if self.projector is not None and self.alpha is not None:
-            f_tv = self.projector(f_t, multi_level_vis)
+            f_tv = self.projector(f_t_unit, multi_level_vis)
             f_t_tilde = f_t_tilde + self.alpha * f_tv
         if self.task_adapter is not None and self.beta is not None:
             f_t_tilde = f_t_tilde + self.beta * self.task_adapter.unsqueeze(0)
@@ -207,7 +210,7 @@ class FrozenFastCLIPCPL(nn.Module):
             alpha_init=cfg.alpha_init,
             beta_init=cfg.beta_init,
             temperature=cfg.temperature,
-            dropout=cfg.dropout,
+            dropout=cfg.cpl_dropout,
         )
 
     def forward(
@@ -319,7 +322,7 @@ class EngageCLIPCPL(nn.Module):
             alpha_init=cfg.alpha_init,
             beta_init=cfg.beta_init,
             temperature=cfg.temperature,
-            dropout=cfg.dropout,
+            dropout=cfg.cpl_dropout,
         )
 
     def _run_resblock_attn(self, block: nn.Module, x_nld: torch.Tensor) -> torch.Tensor:
@@ -357,7 +360,7 @@ class EngageCLIPCPL(nn.Module):
         eot_idx = toks.argmax(dim=-1)
         x = x[torch.arange(len(prompt_texts), device=device), eot_idx]
         x = x @ self.frozen_text_clip.text_projection
-        return x
+        return F.normalize(x.float(), dim=-1)
 
     def encode_video(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Trả về `(video_emb (B, D'), multi_level_feats (B, Q, D_vis))`."""
@@ -482,6 +485,53 @@ class EngageCLIPCPL(nn.Module):
         if cpl_params:
             groups.append({"params": cpl_params, "lr": lr_cpl, "weight_decay": weight_decay, "name": "cpl_vplm"})
         return groups
+
+    def get_video_and_cpl_param_groups(
+        self,
+        lr_vision: float = 1e-5,
+        lr_temporal: float = 1e-2,
+        lr_vplm: float = 1e-3,
+        lr_cpl: float = 1e-3,
+        weight_decay: float = 1e-4,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Tách riêng nhóm Video/VPLM (SGD như EngageCLIP) và nhóm CPL Head (AdamW như CPL AAAI 2024)."""
+        vision_params: list[nn.Parameter] = []
+        temporal_params: list[nn.Parameter] = []
+        vplm_params: list[nn.Parameter] = []
+        cpl_decay_params: list[nn.Parameter] = []
+        cpl_nodecay_params: list[nn.Parameter] = []
+
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith("visual."):
+                vision_params.append(p)
+            elif name.startswith(("cta_blocks.", "temporal_head.", "temporal_pos_embed")):
+                temporal_params.append(p)
+            elif name.startswith(("local_prompts", "global_prompts")):
+                vplm_params.append(p)
+            else:
+                # Không decay alpha, beta, bias, LayerNorm (1D) để alpha/beta không bị kéo về 0
+                if p.ndim < 2:
+                    cpl_nodecay_params.append(p)
+                else:
+                    cpl_decay_params.append(p)
+
+        video_groups: list[dict[str, Any]] = []
+        if vision_params:
+            video_groups.append({"params": vision_params, "lr": lr_vision, "weight_decay": weight_decay, "name": "vision"})
+        if temporal_params:
+            video_groups.append({"params": temporal_params, "lr": lr_temporal, "weight_decay": weight_decay, "name": "temporal"})
+        if vplm_params:
+            video_groups.append({"params": vplm_params, "lr": lr_vplm, "weight_decay": weight_decay, "name": "vplm"})
+
+        cpl_groups: list[dict[str, Any]] = []
+        if cpl_decay_params:
+            cpl_groups.append({"params": cpl_decay_params, "lr": lr_cpl, "weight_decay": weight_decay, "name": "cpl_decay"})
+        if cpl_nodecay_params:
+            cpl_groups.append({"params": cpl_nodecay_params, "lr": lr_cpl, "weight_decay": 0.0, "name": "cpl_nodecay"})
+
+        return video_groups, cpl_groups
 
     def count_trainable_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
