@@ -347,6 +347,67 @@ def train_one_fast_frozen_run(
     return result
 
 
+def _dataloader_worker_init(_worker_id: int) -> None:
+    """Tránh OpenCV đẻ thêm thread con bên trong mỗi DataLoader worker."""
+    cv2.setNumThreads(0)
+
+
+def _loader_kwargs(num_workers: int) -> dict[str, Any]:
+    if num_workers > 0:
+        return {
+            "persistent_workers": True,
+            "prefetch_factor": 4,
+            "worker_init_fn": _dataloader_worker_init,
+        }
+    return {}
+
+
+class GpuVideoAugmentor(nn.Module):
+    """Chuyển augment & chuẩn hóa CLIP sang GPU để giải phóng bottleneck CPU worker."""
+
+    def __init__(self, image_size: int = 224, is_train: bool = True) -> None:
+        super().__init__()
+        self.image_size = image_size
+        self.is_train = is_train
+        self.register_buffer(
+            "mean",
+            torch.tensor(CLIP_MEAN, dtype=torch.float32).view(1, 1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "std",
+            torch.tensor(CLIP_STD, dtype=torch.float32).view(1, 1, 3, 1, 1),
+            persistent=False,
+        )
+        if is_train:
+            # Bỏ hue trong ColorJitter để tránh chuyển RGB<->HSV tốn 60%+ thời gian transform
+            self.train_aug = T.Compose(
+                [
+                    T.RandomResizedCrop(image_size, scale=(0.8, 1.0), antialias=True),
+                    T.RandomHorizontalFlip(p=0.5),
+                    T.RandomRotation(degrees=10),
+                    T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
+                ]
+            )
+        else:
+            self.eval_resize = T.Resize((image_size, image_size), antialias=True)
+
+    @torch.no_grad()
+    def forward(self, frames: torch.Tensor) -> torch.Tensor:
+        if frames.dtype == torch.uint8:
+            x = frames.float().div_(255.0)
+        else:
+            x = frames.float()
+
+        if self.is_train:
+            x = torch.stack([self.train_aug(x[b]) for b in range(x.shape[0])], dim=0)
+        elif x.shape[-2:] != (self.image_size, self.image_size):
+            b, t, c, h, w = x.shape
+            x = self.eval_resize(x.reshape(b * t, c, h, w)).reshape(b, t, c, self.image_size, self.image_size)
+
+        return (x - self.mean) / self.std
+
+
 class EngageCLIPCPLDataset(Dataset):
     """Đọc chuỗi khuôn mặt `.npz` + `f_t` (B, K_cls, D') đã gắn sẵn concept prompt."""
 
@@ -358,9 +419,12 @@ class EngageCLIPCPLDataset(Dataset):
         is_train: bool = True,
         dual_train_views: bool = True,
         image_size: int = 224,
+        return_uint8: bool = False,
     ) -> None:
         self.faces_dir = faces_dir
         self.text_feat_map = text_feat_map
+        self.image_size = image_size
+        self.return_uint8 = return_uint8
         self.samples: list[tuple[str, int, str]] = []
 
         for row in tqdm(
@@ -376,13 +440,16 @@ class EngageCLIPCPLDataset(Dataset):
             if is_train and dual_train_views:
                 self.samples.append((row.clip_id, int(row.label_id), "view_1"))
 
-        if is_train:
+        if self.return_uint8:
+            self.eval_resize = T.Resize((image_size, image_size), antialias=True)
+            self.transform = None
+        elif is_train:
             self.transform = T.Compose(
                 [
                     T.RandomResizedCrop(image_size, scale=(0.8, 1.0), antialias=True),
                     T.RandomHorizontalFlip(p=0.5),
                     T.RandomRotation(degrees=10),
-                    T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
+                    T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
                     T.ToDtype(torch.float32, scale=True),
                     T.Normalize(mean=CLIP_MEAN, std=CLIP_STD),
                 ]
@@ -413,7 +480,12 @@ class EngageCLIPCPLDataset(Dataset):
             else:
                 arr = data[view_key] if view_key in data else data["view_0"]
         vid = torch.from_numpy(np.ascontiguousarray(arr)).permute(0, 3, 1, 2)
-        return self.transform(vid), self.text_feat_map[clip_id], label_id, clip_id
+        if self.return_uint8:
+            if vid.shape[-2:] != (self.image_size, self.image_size):
+                vid = self.eval_resize(vid)
+        else:
+            vid = self.transform(vid)
+        return vid, self.text_feat_map[clip_id], label_id, clip_id
 
 
 @torch.no_grad()
@@ -423,6 +495,7 @@ def evaluate_cpl(
     device: torch.device,
     use_amp: bool,
     desc: str,
+    eval_aug: nn.Module | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     model.eval()
     all_logits: list[np.ndarray] = []
@@ -430,6 +503,8 @@ def evaluate_cpl(
     all_cids: list[str] = []
     for frames, text_feats, targets, cids in tqdm(loader, desc=desc, leave=False):
         frames = frames.to(device, non_blocking=True)
+        if eval_aug is not None:
+            frames = eval_aug(frames)
         text_feats = text_feats.to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
             out = model(frames, text_features=text_feats)
@@ -479,14 +554,25 @@ def train_one_cpl_run(
 
     prep_bar = tqdm(total=3, desc=f"[{run_name}] Chuẩn bị Dataset / CLIP / Checkpoint", leave=False)
     prep_bar.set_postfix_str("1/3 Quét dataset")
-    ds_train = EngageCLIPCPLDataset(df_train, faces_dir, text_feat_map, is_train=True, dual_train_views=dual_train_views)
-    ds_val = EngageCLIPCPLDataset(df_val, faces_dir, text_feat_map, is_train=False, dual_train_views=False)
-    ds_test = EngageCLIPCPLDataset(df_test, faces_dir, text_feat_map, is_train=False, dual_train_views=False)
+    ds_train = EngageCLIPCPLDataset(df_train, faces_dir, text_feat_map, is_train=True, dual_train_views=dual_train_views, return_uint8=True)
+    ds_val = EngageCLIPCPLDataset(df_val, faces_dir, text_feat_map, is_train=False, dual_train_views=False, return_uint8=True)
+    ds_test = EngageCLIPCPLDataset(df_test, faces_dir, text_feat_map, is_train=False, dual_train_views=False, return_uint8=True)
 
     eval_bs = max(batch_size * 2, 16)
-    dl_train = DataLoader(ds_train, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True, drop_last=len(ds_train) >= batch_size)
-    dl_val = DataLoader(ds_val, batch_size=eval_bs, shuffle=False, num_workers=num_workers, pin_memory=True)
-    dl_test = DataLoader(ds_test, batch_size=eval_bs, shuffle=False, num_workers=num_workers, pin_memory=True)
+    loader_extra = _loader_kwargs(num_workers)
+    dl_train = DataLoader(
+        ds_train,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=len(ds_train) >= batch_size,
+        **loader_extra,
+    )
+    dl_val = DataLoader(ds_val, batch_size=eval_bs, shuffle=False, num_workers=num_workers, pin_memory=True, **loader_extra)
+    dl_test = DataLoader(ds_test, batch_size=eval_bs, shuffle=False, num_workers=num_workers, pin_memory=True, **loader_extra)
+    train_aug = GpuVideoAugmentor(is_train=True).to(device)
+    eval_aug = GpuVideoAugmentor(is_train=False).to(device)
     prep_bar.update(1)
 
     prep_bar.set_postfix_str("2/3 Tải & nạp CLIP ViT-B/32")
@@ -568,6 +654,7 @@ def train_one_cpl_run(
         pbar = tqdm(dl_train, desc=f"{run_name} | Ep {epoch:02d}/{epochs}", leave=False)
         for step, (frames, text_feats, targets, _) in enumerate(pbar, start=1):
             frames = frames.to(device, non_blocking=True)
+            frames = train_aug(frames)
             text_feats = text_feats.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
 
@@ -606,7 +693,7 @@ def train_one_cpl_run(
             if sched_cpl is not None:
                 sched_cpl.step()
 
-        val_metrics, _ = evaluate_cpl(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}")
+        val_metrics, _ = evaluate_cpl(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}", eval_aug=eval_aug)
         ep_row = {
             "epoch": epoch,
             "train_loss": round(running_loss / max(n_steps, 1), 5),
@@ -647,8 +734,8 @@ def train_one_cpl_run(
     if best_ckpt.is_file():
         best_state = torch.load(best_ckpt, map_location=device)
         model.load_state_dict(best_state["model"], strict=False)
-    val_best_metrics, _ = evaluate_cpl(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Best Val")
-    test_metrics, test_preds = evaluate_cpl(model, dl_test, device, use_amp=use_amp, desc=f"{run_name} | Best Test")
+    val_best_metrics, _ = evaluate_cpl(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Best Val", eval_aug=eval_aug)
+    test_metrics, test_preds = evaluate_cpl(model, dl_test, device, use_amp=use_amp, desc=f"{run_name} | Best Test", eval_aug=eval_aug)
 
     # Lưu kèm top-K khái niệm giải thích cho từng mẫu Test
     explanations = [
