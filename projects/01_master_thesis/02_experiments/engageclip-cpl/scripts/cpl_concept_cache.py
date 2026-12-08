@@ -337,7 +337,7 @@ def build_visual_concept_cache(
     faces_dir: Path,
     device: torch.device,
     top_k: int = 10,
-    top_m_proto: int = 1,
+    top_m_proto: int = 16,
     prompt_prefix: str = "A close-up video frame of a student",
     concepts_json: Path | None = None,
     use_amp: bool = True,
@@ -404,12 +404,45 @@ def build_visual_concept_cache(
     sim_concept_train = sim_raw - sim_raw.mean(dim=0, keepdim=True) if sim_raw.shape[0] > 1 else sim_raw
 
     top_m = max(1, min(int(top_m_proto), len(valid_train_ids)))
-    if top_m == 1:
+    has_subject = "subject_id" in df_all.columns
+    if top_m > 1 and has_subject:
+        cid_to_subj = dict(zip(df_all["clip_id"].astype(str), df_all["subject_id"].astype(str)))
+        train_subjs = [cid_to_subj.get(str(cid), str(cid)) for cid in valid_train_ids]
+        uniq_subjs = sorted(set(train_subjs))
+    else:
+        train_subjs = []
+        uniq_subjs = []
+
+    if top_m > 1 and len(uniq_subjs) >= 2:
+        # Subject-deconfounded prototypes: lấy tối đa 1 clip khớp nhất mỗi học viên, rồi trung bình top-M học viên
+        subj_to_cols: dict[str, list[int]] = {s: [] for s in uniq_subjs}
+        for col_i, sb in enumerate(train_subjs):
+            subj_to_cols[sb].append(col_i)
+        n_concepts = len(concepts)
+        n_subjs = len(uniq_subjs)
+        vis_dim = train_centered.shape[1]
+        subj_best_sim = torch.empty((n_concepts, n_subjs), dtype=torch.float32)
+        subj_best_vec = torch.empty((n_concepts, n_subjs, vis_dim), dtype=torch.float32)
+        for s_idx, sb in enumerate(uniq_subjs):
+            cols = subj_to_cols[sb]
+            mx_val, mx_pos = sim_concept_train[:, cols].max(dim=1)
+            subj_best_sim[:, s_idx] = mx_val
+            chosen_cols = [cols[int(p)] for p in mx_pos.tolist()]
+            subj_best_vec[:, s_idx, :] = train_centered[chosen_cols]
+        m_eff = min(top_m, n_subjs)
+        _, top_subj_idx = torch.topk(subj_best_sim, k=m_eff, dim=1)  # (I, M_subj)
+        gathered = torch.gather(
+            subj_best_vec,
+            1,
+            top_subj_idx.unsqueeze(-1).expand(-1, -1, vis_dim),
+        )
+        key_features = F.normalize(gathered.mean(dim=1), dim=-1, eps=1e-6)
+    elif top_m == 1:
         best_idx = sim_concept_train.argmax(dim=1)  # (I,)
         key_features = train_centered[best_idx]     # (I, D')
     else:
         _, topm_idx = torch.topk(sim_concept_train, k=top_m, dim=1)  # (I, M)
-        key_features = F.normalize(train_centered[topm_idx].mean(dim=1), dim=-1)
+        key_features = F.normalize(train_centered[topm_idx].mean(dim=1), dim=-1, eps=1e-6)
 
     # 4. Giai đoạn (b): Truy vấn Top-K Keys bằng Z-score hiệu chuẩn trên Train (CPL Fig. 3b)
     if len(valid_train_ids) > 1:

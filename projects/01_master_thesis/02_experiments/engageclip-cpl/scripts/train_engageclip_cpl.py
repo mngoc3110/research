@@ -11,12 +11,13 @@ Tích hợp đầy đủ cả 2 phần thử nghiệm đối chứng:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import random
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import cv2
 import numpy as np
@@ -112,6 +113,84 @@ def _trainable_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     return {k: v.detach().cpu() for k, v in model.state_dict().items() if k in trainable_keys}
 
 
+class _TrainableEMA:
+    """EMA nhẹ chỉ giữ bản sao tham số khả huấn (~44M), không nhân đôi backbone CLIP đóng băng."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.992) -> None:
+        self.decay = float(decay)
+        self.shadow: dict[str, torch.Tensor] = {
+            name: param.detach().float().clone()
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module, step: int | None = None) -> None:
+        eff_decay = self.decay
+        if step is not None and step > 0:
+            eff_decay = min(self.decay, float(1 + step) / float(10 + step))
+        one_minus = 1.0 - eff_decay
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            buf = self.shadow.get(name)
+            p_fp32 = param.detach().float()
+            if buf is None or buf.device != p_fp32.device:
+                self.shadow[name] = p_fp32.clone()
+            else:
+                buf.mul_(eff_decay).add_(p_fp32, alpha=one_minus)
+
+    @contextmanager
+    def apply_to(self, model: nn.Module) -> Iterator[None]:
+        backup: dict[str, torch.Tensor] = {}
+        try:
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if name in self.shadow:
+                        backup[name] = param.data.detach().clone()
+                        param.data.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if name in backup:
+                        param.data.copy_(backup[name])
+
+    def state_dict(self) -> dict[str, torch.Tensor]:
+        return {k: v.detach().cpu() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, state: dict[str, torch.Tensor] | None) -> None:
+        if not state:
+            return
+        for k, v in state.items():
+            if k in self.shadow:
+                self.shadow[k] = v.to(device=self.shadow[k].device, dtype=torch.float32).clone()
+
+
+def _build_smoothed_targets(
+    targets: torch.Tensor,
+    num_classes: int,
+    label_smoothing: float,
+) -> torch.Tensor:
+    one_hot = F.one_hot(targets, num_classes=num_classes).float()
+    if label_smoothing <= 0.0:
+        return one_hot
+    return one_hot * (1.0 - label_smoothing) + (label_smoothing / float(num_classes))
+
+
+def _soft_cross_entropy(
+    logits: torch.Tensor,
+    soft_targets: torch.Tensor,
+    class_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    log_probs = F.log_softmax(logits.float(), dim=-1)
+    if class_weights is not None:
+        per_class = -(soft_targets * log_probs) * class_weights.view(1, -1)
+        weight_norm = (soft_targets * class_weights.view(1, -1)).sum(dim=-1).clamp_min(1e-6)
+        return (per_class.sum(dim=-1) / weight_norm).mean()
+    return -(soft_targets * log_probs).sum(dim=-1).mean()
+
+
 @torch.no_grad()
 def precompute_prompt_text_features(
     clip_model: Any,
@@ -124,19 +203,20 @@ def precompute_prompt_text_features(
     use_amp: bool = True,
     batch_size: int = 128,
 ) -> dict[str, torch.Tensor]:
-    """Mã hóa trước `f_t` `(K_cls, D')` từ Frozen CLIP Text Encoder để tăng tốc train gấp 3x."""
+    """Mã hóa trước `f_t` `(K_cls, D')` kèm khử suy biến đồng nhất giữa 4 lớp (`cos < 0.80`)."""
     clip_model = clip_model.to(device).eval()
 
     def _encode_batch(texts: list[str]) -> torch.Tensor:
         toks = tokenizer(texts).to(device)
         with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
             emb = clip_model.encode_text(toks)
-        return F.normalize(emb.float(), dim=-1).cpu()
+        return F.normalize(emb.float(), dim=-1, eps=1e-6).cpu()
 
+    base_texts = [f"A facial sequence of a {c} student." for c in class_names]
+    base_raw = _encode_batch(base_texts)  # (K_cls, D')
+    base_debias = F.normalize(base_raw - 0.85 * base_raw.mean(dim=0, keepdim=True), dim=-1, eps=1e-6)
     if not use_cgp:
-        base_texts = [f"A facial sequence of a {c} student." for c in class_names]
-        base_emb = _encode_batch(base_texts)  # (K_cls, D')
-        return {cid: base_emb.clone() for cid in clip_ids}
+        return {cid: base_debias.clone() for cid in clip_ids}
 
     # Lọc các tổ hợp Top-K duy nhất để tránh mã hóa lặp lại
     unique_prompts: dict[tuple[int, ...], torch.Tensor] = {}
@@ -146,7 +226,8 @@ def precompute_prompt_text_features(
         flat_texts = [cache.build_prompt_for_indices(list(k), c) for k in chunk for c in class_names]
         embs = _encode_batch(flat_texts).reshape(len(chunk), len(class_names), -1)
         for k, e in zip(chunk, embs):
-            unique_prompts[k] = e
+            e_debias = F.normalize(e - 0.92 * e.mean(dim=0, keepdim=True), dim=-1, eps=1e-6)
+            unique_prompts[k] = F.normalize(0.5 * base_debias + 0.5 * e_debias, dim=-1, eps=1e-6)
 
     return {cid: unique_prompts[tuple(cache.clip_topk_indices[cid])] for cid in clip_ids if cid in cache.clip_topk_indices}
 
@@ -222,10 +303,14 @@ def train_one_fast_frozen_run(
     seed: int,
     epochs: int = 50,
     batch_size: int = 128,
-    lr: float = 3e-4,
-    weight_decay: float = 1e-2,
+    lr: float = 1e-4,
+    weight_decay: float = 5e-2,
     use_class_weight: bool = False,
     keep_best_ckpt: bool = False,
+    label_smoothing: float = 0.1,
+    prior_weight: float = 0.0,
+    mixup_alpha: float = 0.0,
+    ema_decay: float = 0.96,
 ) -> dict[str, Any]:
     """Huấn luyện siêu nhanh (~1–2 phút/run trên Colab T4) theo Fig. 3c CPL (khóa cả Visual & Text Encoder)."""
     set_seed(seed)
@@ -254,12 +339,12 @@ def train_one_fast_frozen_run(
     if use_class_weight:
         counts = np.bincount(df_train["label_id"].to_numpy(), minlength=4).astype(np.float64)
         weights = counts.sum() / (4.0 * np.maximum(counts, 1.0))
-        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device), label_smoothing=0.05)
+        class_weights = torch.tensor(weights, dtype=torch.float32, device=device)
     else:
-        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+        class_weights = None
 
     # Đúng optimizer AdamW + CosineAnnealingLR (tách no_decay cho alpha, beta, pos, task_adapter, bias, LayerNorm)
-    no_decay_kw = ("bias", "ln", "norm", "pos", "task_adapter", "alpha", "beta")
+    no_decay_kw = ("bias", "ln", "norm", "pos", "task_adapter", "alpha", "beta", "coop")
     decay_p = [
         p for n, p in model.named_parameters()
         if p.requires_grad and p.ndim >= 2 and not any(kw in n.lower() for kw in no_decay_kw)
@@ -273,11 +358,13 @@ def train_one_fast_frozen_run(
         opt_groups.append({"params": decay_p, "weight_decay": weight_decay})
     if nodecay_p:
         opt_groups.append({"params": nodecay_p, "weight_decay": 0.0})
-    optimizer = torch.optim.AdamW(opt_groups, lr=lr)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
+    optimizer = torch.optim.AdamW(opt_groups, lr=lr, betas=(0.9, 0.98), eps=1e-8)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.02)
+    ema = _TrainableEMA(model, decay=ema_decay)
+    mix_rng = np.random.default_rng(seed + 1000)
 
     best_ckpt = run_dir / "checkpoint_best.pt"
-    best_val_score = -1.0
+    best_sel_score = -1.0
     best_epoch = 0
     history: list[dict[str, Any]] = []
     t0 = time.time()
@@ -291,25 +378,45 @@ def train_one_fast_frozen_run(
             optimizer.zero_grad(set_to_none=True)
             f_in = f_embs.to(device, non_blocking=True).float()
             m_in = m_vis.to(device, non_blocking=True).float()
+            t_in = t_feats.to(device, non_blocking=True).float()
+            y_soft = _build_smoothed_targets(targets.to(device, non_blocking=True), 4, label_smoothing)
+
             # Feature augmentation nhẹ (frame dropout + jitter) chống overfit trên đặc trưng đóng băng
-            keep_mask = (torch.rand(f_in.shape[0], f_in.shape[1], 1, device=device) > 0.10).float()
+            keep_mask = (torch.rand(f_in.shape[0], f_in.shape[1], 1, device=device) > 0.15).float()
             f_in = f_in * keep_mask + 0.01 * torch.randn_like(f_in)
-            m_in = m_in + 0.01 * torch.randn_like(m_in)
-            out = model(
-                f_in,
-                m_in,
-                t_feats.to(device, non_blocking=True),
-            )
-            loss = criterion(out["logits"], targets.to(device, non_blocking=True))
+            m_in = F.dropout(m_in, p=0.20, training=True) + 0.01 * torch.randn_like(m_in)
+
+            # Cross-Subject Feature Mixup (50% batch) ép mô hình học ranh giới hành vi thay vì nhớ mặt từng học viên
+            if mixup_alpha > 0.0 and f_in.shape[0] > 1 and mix_rng.random() < 0.5:
+                lam = float(mix_rng.beta(mixup_alpha, mixup_alpha))
+                lam = max(lam, 1.0 - lam)
+                perm = torch.randperm(f_in.shape[0], device=device)
+                f_in = lam * f_in + (1.0 - lam) * f_in[perm]
+                m_in = lam * m_in + (1.0 - lam) * m_in[perm]
+                t_in = F.normalize(lam * t_in + (1.0 - lam) * t_in[perm], dim=-1, eps=1e-6)
+                y_soft = lam * y_soft + (1.0 - lam) * y_soft[perm]
+
+            out = model(f_in, m_in, t_in)
+            loss = _soft_cross_entropy(out["logits"], y_soft, class_weights=class_weights)
+            if prior_weight > 0.0:
+                prior_loss = (1.0 - (out["text_emb"] * out["prior_text_emb"]).sum(dim=-1)).mean()
+                loss = loss + prior_weight * prior_loss
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
+            ema.update(model)
             running_loss += float(loss.item())
             n_steps += 1
         scheduler.step()
 
-        val_m, _ = evaluate_fast_frozen(model, dl_va, device)
-        sel_score = val_m["uar"] if use_class_weight else val_m["acc_pct"]
+        with ema.apply_to(model):
+            val_m, _ = evaluate_fast_frozen(model, dl_va, device)
+            sel_score = val_m["uar"] if use_class_weight else (val_m["acc_pct"] + 10.0 * val_m["macro_f1"])
+            if sel_score > best_sel_score:
+                best_sel_score = sel_score
+                best_epoch = epoch
+                torch.save({"epoch": epoch, "model": _trainable_state_dict(model), "val_metrics": val_m}, best_ckpt)
+
         history.append(
             {
                 "epoch": epoch,
@@ -320,12 +427,11 @@ def train_one_fast_frozen_run(
                 "val_qwk": val_m["qwk"],
             }
         )
-        if sel_score > best_val_score:
-            best_val_score = sel_score
-            best_epoch = epoch
-            torch.save({"epoch": epoch, "model": _trainable_state_dict(model), "val_metrics": val_m}, best_ckpt)
-
-        pbar.set_postfix(loss=f"{running_loss / max(n_steps, 1):.3f}", v_acc=f"{val_m['acc_pct']:.1f}", v_uar=f"{val_m['uar']:.3f}")
+        pbar.set_postfix(
+            loss=f"{running_loss / max(n_steps, 1):.3f}",
+            v_acc=f"{val_m['acc_pct']:.1f}",
+            v_f1=f"{val_m['macro_f1']:.3f}",
+        )
 
     if best_ckpt.is_file():
         model.load_state_dict(torch.load(best_ckpt, map_location=device)["model"], strict=False)
@@ -573,10 +679,10 @@ def train_one_cpl_run(
     epochs: int = 50,
     batch_size: int = 8,
     grad_accum: int = 4,
-    lr_vision: float = 5e-5,
-    lr_temporal: float = 2e-4,
-    lr_cpl: float = 5e-4,
-    weight_decay: float = 1e-2,
+    lr_vision: float = 1.5e-5,
+    lr_temporal: float = 1e-4,
+    lr_cpl: float = 1.5e-4,
+    weight_decay: float = 5e-2,
     use_amp: bool = True,
     use_class_weight: bool = False,
     dual_train_views: bool = True,
@@ -584,6 +690,10 @@ def train_one_cpl_run(
     resume: bool = True,
     keep_best_ckpt: bool = False,
     warmup_epochs: int = 3,
+    label_smoothing: float = 0.1,
+    prior_weight: float = 0.0,
+    mixup_alpha: float = 0.0,
+    ema_decay: float = 0.992,
 ) -> dict[str, Any]:
     set_seed(seed)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -620,9 +730,9 @@ def train_one_cpl_run(
     if use_class_weight:
         counts = np.bincount(df_train["label_id"].to_numpy(), minlength=4).astype(np.float64)
         weights = counts.sum() / (4.0 * np.maximum(counts, 1.0))
-        criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device))
+        class_weights = torch.tensor(weights, dtype=torch.float32, device=device)
     else:
-        criterion = nn.CrossEntropyLoss()
+        class_weights = None
 
     param_groups = model.get_optimizer_param_groups(
         lr_vision=lr_vision, lr_temporal=lr_temporal, lr_cpl=lr_cpl, weight_decay=weight_decay
@@ -633,11 +743,15 @@ def train_one_cpl_run(
     warmup_steps = min(max(warmup_epochs, 0) * updates_per_epoch, total_opt_steps // 2)
     global_opt_step = 0
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
+    ema = _TrainableEMA(model, decay=ema_decay)
+    mix_rng = np.random.default_rng(seed + 2026)
 
     last_ckpt = run_dir / "checkpoint_last.pt"
     best_ckpt = run_dir / "checkpoint_best.pt"
     start_epoch = 1
     best_val_acc = -1.0
+    best_acc_epoch = 0
+    best_sel_score = -1.0
     best_epoch = 0
     history: list[dict[str, Any]] = []
 
@@ -647,11 +761,15 @@ def train_one_cpl_run(
         model.load_state_dict(ckpt["model"], strict=False)
         start_epoch = int(ckpt["epoch"]) + 1
         best_val_acc = float(ckpt.get("best_val_acc", -1.0))
+        best_acc_epoch = int(ckpt.get("best_acc_epoch", ckpt.get("best_epoch", 0)))
+        best_sel_score = float(ckpt.get("best_sel_score", best_val_acc))
         best_epoch = int(ckpt.get("best_epoch", 0))
         history = list(ckpt.get("history", []))
         global_opt_step = int(ckpt.get("global_opt_step", (start_epoch - 1) * updates_per_epoch))
         if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
+        if ckpt.get("ema") is not None:
+            ema.load_state_dict(ckpt["ema"])
         try:
             if ckpt.get("optimizer") is not None:
                 optimizer.load_state_dict(ckpt["optimizer"])
@@ -678,10 +796,27 @@ def train_one_cpl_run(
             frames = train_aug(frames)
             text_feats = text_feats.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
+            y_soft = _build_smoothed_targets(targets, 4, label_smoothing)
+
+            if mixup_alpha > 0.0 and frames.shape[0] > 1 and mix_rng.random() < 0.5:
+                lam = float(mix_rng.beta(mixup_alpha, mixup_alpha))
+                lam = max(lam, 1.0 - lam)
+                perm = torch.randperm(frames.shape[0], device=device)
+                frames = lam * frames + (1.0 - lam) * frames[perm]
+                text_feats = F.normalize(
+                    lam * text_feats.float() + (1.0 - lam) * text_feats[perm].float(),
+                    dim=-1,
+                    eps=1e-6,
+                ).to(text_feats.dtype)
+                y_soft = lam * y_soft + (1.0 - lam) * y_soft[perm]
 
             with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
                 out = model(frames, text_features=text_feats)
-                loss = criterion(out["logits"], targets) / float(grad_accum)
+                total_loss = _soft_cross_entropy(out["logits"], y_soft, class_weights=class_weights)
+                if prior_weight > 0.0:
+                    prior_loss = (1.0 - (out["text_emb"].float() * out["prior_text_emb"].float()).sum(dim=-1)).mean()
+                    total_loss = total_loss + prior_weight * prior_loss
+                loss = total_loss / float(grad_accum)
 
             scaler.scale(loss).backward()
             running_loss += float(loss.item()) * float(grad_accum)
@@ -691,14 +826,26 @@ def train_one_cpl_run(
                 global_opt_step += 1
                 _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
+                ema.update(model, step=global_opt_step)
 
             pbar.set_postfix(loss=f"{running_loss / n_steps:.4f}")
 
-        val_metrics, _ = evaluate_cpl(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}", eval_aug=eval_aug)
+        with ema.apply_to(model):
+            val_metrics, _ = evaluate_cpl(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}", eval_aug=eval_aug)
+            if val_metrics["acc_pct"] > best_val_acc:
+                best_val_acc = val_metrics["acc_pct"]
+                best_acc_epoch = epoch
+
+            sel_score = val_metrics["uar"] if use_class_weight else (val_metrics["acc_pct"] + 10.0 * val_metrics["macro_f1"])
+            if sel_score > best_sel_score:
+                best_sel_score = sel_score
+                best_epoch = epoch
+                torch.save({"epoch": epoch, "model": _trainable_state_dict(model), "val_metrics": val_metrics}, best_ckpt)
+
         ep_row = {
             "epoch": epoch,
             "train_loss": round(running_loss / max(n_steps, 1), 5),
@@ -709,20 +856,18 @@ def train_one_cpl_run(
         }
         history.append(ep_row)
 
-        if val_metrics["acc_pct"] > best_val_acc:
-            best_val_acc = val_metrics["acc_pct"]
-            best_epoch = epoch
-            torch.save({"epoch": epoch, "model": _trainable_state_dict(model), "val_metrics": val_metrics}, best_ckpt)
-
         if epoch < epochs:
             torch.save(
                 {
                     "epoch": epoch,
                     "model": _trainable_state_dict(model),
                     "optimizer": optimizer.state_dict(),
+                    "ema": ema.state_dict(),
                     "global_opt_step": global_opt_step,
                     "scaler": scaler.state_dict(),
                     "best_val_acc": best_val_acc,
+                    "best_acc_epoch": best_acc_epoch,
+                    "best_sel_score": best_sel_score,
                     "best_epoch": best_epoch,
                     "history": history,
                 },
@@ -731,7 +876,7 @@ def train_one_cpl_run(
         print(
             f"[{run_name}] Ep {epoch:02d}/{epochs} | loss={ep_row['train_loss']:.4f} | "
             f"val_acc={val_metrics['acc_pct']:.2f}% | val_uar={val_metrics['uar']:.4f} | "
-            f"val_f1={val_metrics['macro_f1']:.4f} | best={best_val_acc:.2f}%@ep{best_epoch}"
+            f"val_f1={val_metrics['macro_f1']:.4f} | best={best_val_acc:.2f}%@ep{best_acc_epoch} | sel@ep{best_epoch}"
         )
 
     if best_ckpt.is_file():
@@ -832,8 +977,8 @@ def run_engageclip_cpl_suite(
     batch_size: int = 8,
     grad_accum: int = 4,
     fast_batch_size: int = 128,
-    top_k_concepts: int = 10,
-    top_m_proto: int = 1,
+    top_k_concepts: int = 6,
+    top_m_proto: int = 16,
     use_amp: bool = True,
     use_class_weight: bool = False,
     dual_train_views: bool = True,
@@ -889,7 +1034,7 @@ def run_engageclip_cpl_suite(
     ):
         active_concepts = concepts_override if concepts_override is not None else concepts_json
         c_suffix = Path(active_concepts).stem if active_concepts is not None else "default80"
-        cpath = out_root / "caches" / f"{tag}_{c_suffix}_centered_k{top_k_concepts}_m{top_m_proto}_cache.pt"
+        cpath = out_root / "caches" / f"{tag}_{c_suffix}_sd_k{top_k_concepts}_m{top_m_proto}_cache.pt"
         if resume and cpath.is_file():
             cache = ConceptCacheArtifacts.load(cpath)
         else:
@@ -1084,8 +1229,8 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--fast-batch-size", type=int, default=128)
-    parser.add_argument("--top-k", type=int, default=10)
-    parser.add_argument("--top-m-proto", type=int, default=1)
+    parser.add_argument("--top-k", type=int, default=6)
+    parser.add_argument("--top-m-proto", type=int, default=16)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 2024])
     parser.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     parser.add_argument("--amp", action="store_true")

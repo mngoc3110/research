@@ -84,6 +84,8 @@ class EngageCLIPCPLConfig:
     pretrained: str = "openai"
     num_frames: int = 20
     num_global_prompts: int = 10      # GVP M_v = 10 (EngageCLIP)
+    num_text_prompts: int = 8         # M_t = 8 vector ngữ cảnh CoOp [u_1..u_8, {class}]
+    use_coop_prompt: bool = True
     freeze_vit_backbone: bool = True  # Khóa 12 ViT blocks (Sec 3.3.1 & Table 7 ~44-47M params)
     use_temporal: bool = True         # T.M. (CTA + IIA + Multiframe Integration Transformer)
     use_vplm: bool = True             # VPLM (LFP + GVP)
@@ -96,14 +98,15 @@ class EngageCLIPCPLConfig:
     top_k_concepts: int = 6           # K = 6 vừa trọn 77 token CLIP với cụm từ FACS 7-9 từ
     projector_layers: int = 1
     projector_heads: int = 8
-    alpha_init: float = 1e-3          # CPL Eq. 2 (khởi tạo nhỏ tránh nhiễu text prior, đủ gradient học nhanh)
-    beta_init: float = 1e-3           # CPL Eq. 2
-    temperature: float = 0.01         # tau = 0.01 khớp EngageCLIP Sec 4.3 & CPL Eq. 3
+    alpha_init: float = 0.10          # Khởi tạo 0.10 giúp Projector P nhận gradient mạnh ngay từ đầu
+    beta_init: float = 0.05           # Khởi tạo 0.05 cho Task Adapter A
+    max_residual_scale: float = 0.50  # Giới hạn biên độ |alpha_eff|, |beta_eff| <= 0.50 giữ ngôn ngữ prior ổn định
+    temperature: float = 0.05         # tau = 0.05 ổn định độ dốc logit chống overfit 79 chủ thể
     cta_heads: int = 12               # 768 // 64 = 12 heads chuẩn ViT-B
     temporal_heads: int = 8
     temporal_layers: int = 1
-    dropout: float = 0.1              # Video Branch (CTA, MIT) chuẩn EngageCLIP
-    cpl_dropout: float = 0.2          # Dropout riêng cho CPL Projector P
+    dropout: float = 0.15             # Dropout nhánh Video (CTA, MIT)
+    cpl_dropout: float = 0.30         # Dropout cho CPL Projector P
     class_names: tuple[str, ...] = ENGAGENET_CLASS_NAMES
 
 
@@ -254,12 +257,19 @@ class CPLPredictionHead(nn.Module):
         use_task_adapter: bool = True,
         projector_heads: int = 8,
         projector_layers: int = 1,
-        alpha_init: float = 1e-3,
-        beta_init: float = 1e-3,
-        temperature: float = 0.01,
-        dropout: float = 0.1,
+        alpha_init: float = 0.10,
+        beta_init: float = 0.05,
+        max_residual_scale: float = 0.50,
+        temperature: float = 0.05,
+        dropout: float = 0.30,
     ) -> None:
         super().__init__()
+        self.max_residual_scale = max(float(max_residual_scale), 1e-4)
+
+        def _inv_tanh_param(val: float) -> nn.Parameter:
+            ratio = min(max(float(val) / self.max_residual_scale, -0.95), 0.95)
+            return nn.Parameter(torch.full((embed_dim,), math.atanh(ratio)))
+
         if use_projector:
             self.projector = MultiLevelVisualProjector(
                 vision_width=vision_width,
@@ -268,7 +278,7 @@ class CPLPredictionHead(nn.Module):
                 num_layers=projector_layers,
                 dropout=dropout,
             )
-            self.alpha = nn.Parameter(torch.full((embed_dim,), float(alpha_init)))
+            self.alpha = _inv_tanh_param(alpha_init)
         else:
             self.projector = None
             self.alpha = None
@@ -276,7 +286,7 @@ class CPLPredictionHead(nn.Module):
         if use_task_adapter:
             self.task_adapter = nn.Parameter(torch.empty(num_classes, embed_dim))
             nn.init.normal_(self.task_adapter, std=float(embed_dim) ** -0.5)
-            self.beta = nn.Parameter(torch.full((embed_dim,), float(beta_init)))
+            self.beta = _inv_tanh_param(beta_init)
         else:
             self.task_adapter = None
             self.beta = None
@@ -289,21 +299,92 @@ class CPLPredictionHead(nn.Module):
         f_t: torch.Tensor,
         multi_level_vis: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        # Chuẩn hóa L2 cả f_t và f_tv về chuẩn đơn vị để alpha/beta kiểm soát đúng tỷ lệ residual (Eq. 1–2)
-        f_t_unit = F.normalize(f_t.float(), dim=-1).to(f_t.dtype)
+        # Chuẩn hóa L2 cả f_t và f_tv về chuẩn đơn vị để alpha_eff/beta_eff kiểm soát đúng tỷ lệ residual (Eq. 1–2)
+        f_t_unit = F.normalize(f_t.float(), dim=-1, eps=1e-6).to(f_t.dtype)
         f_t_tilde = f_t_unit
         if self.projector is not None and self.alpha is not None:
             f_tv = self.projector(f_t_unit, multi_level_vis)
-            f_tv_unit = F.normalize(f_tv.float(), dim=-1).to(f_t.dtype)
-            f_t_tilde = f_t_tilde + self.alpha * f_tv_unit
+            f_tv_unit = F.normalize(f_tv.float(), dim=-1, eps=1e-6).to(f_t.dtype)
+            alpha_eff = self.max_residual_scale * torch.tanh(self.alpha).to(f_t.dtype)
+            f_t_tilde = f_t_tilde + alpha_eff * f_tv_unit
         if self.task_adapter is not None and self.beta is not None:
-            f_t_tilde = f_t_tilde + self.beta * self.task_adapter.unsqueeze(0)
+            beta_eff = self.max_residual_scale * torch.tanh(self.beta).to(f_t.dtype)
+            f_t_tilde = f_t_tilde + beta_eff * self.task_adapter.unsqueeze(0)
 
-        v_norm = F.normalize(video_emb, dim=-1)
-        t_norm = F.normalize(f_t_tilde, dim=-1)
+        v_norm = F.normalize(video_emb, dim=-1, eps=1e-6)
+        t_norm = F.normalize(f_t_tilde, dim=-1, eps=1e-6)
         cos_sim = torch.einsum("bd,bkd->bk", v_norm, t_norm)
         logits = cos_sim / self.temperature
-        return {"logits": logits, "cos_sim": cos_sim, "video_emb": v_norm, "text_emb": t_norm}
+        return {
+            "logits": logits,
+            "cos_sim": cos_sim,
+            "video_emb": v_norm,
+            "text_emb": t_norm,
+            "prior_text_emb": f_t_unit,
+        }
+
+
+class LearnableClassPromptEncoder(nn.Module):
+    """Bộ học `M_t = 8` vector ngữ cảnh CoOp `[u_1..u_{M_t}, {class}]` qua Frozen CLIP Text Encoder."""
+
+    def __init__(
+        self,
+        frozen_text_clip: nn.Module,
+        tokenizer: Any,
+        class_names: tuple[str, ...],
+        text_attn_mask: torch.Tensor,
+        accepts_attn_mask: bool,
+        num_text_prompts: int = 8,
+    ) -> None:
+        super().__init__()
+        self.frozen_text_clip = frozen_text_clip
+        self.num_classes = len(class_names)
+        self.num_text_prompts = int(num_text_prompts)
+        self._accepts_attn_mask = accepts_attn_mask
+        self.register_buffer("text_attn_mask", text_attn_mask.clone(), persistent=False)
+
+        ctx_dim = int(frozen_text_clip.token_embedding.weight.shape[1])
+        prefix_str = " ".join(["X"] * self.num_text_prompts)
+        prompts_text = [f"{prefix_str} {name}." for name in class_names]
+        tokenized = tokenizer(prompts_text)
+
+        with torch.no_grad():
+            embedding = frozen_text_clip.token_embedding(tokenized.cpu())
+
+        self.register_buffer("token_prefix", embedding[:, :1, :].clone())
+        self.register_buffer("token_suffix", embedding[:, 1 + self.num_text_prompts :, :].clone())
+        self.register_buffer("tokenized_prompts", tokenized.clone())
+
+        self.coop_ctx = nn.Parameter(torch.empty(self.num_text_prompts, ctx_dim))
+        nn.init.normal_(self.coop_ctx, std=0.02)
+
+    def forward(self) -> torch.Tensor:
+        ctx = self.coop_ctx.unsqueeze(0).expand(self.num_classes, -1, -1)
+        x = torch.cat(
+            [
+                self.token_prefix.to(dtype=ctx.dtype, device=ctx.device),
+                ctx,
+                self.token_suffix.to(dtype=ctx.dtype, device=ctx.device),
+            ],
+            dim=1,
+        )
+        x = x + self.frozen_text_clip.positional_embedding.to(dtype=x.dtype, device=x.device)
+
+        batch_first = bool(getattr(self.frozen_text_clip.transformer, "batch_first", True))
+        if not batch_first:
+            x = x.permute(1, 0, 2)
+        if self._accepts_attn_mask:
+            x = self.frozen_text_clip.transformer(x, attn_mask=self.text_attn_mask.to(device=x.device))
+        else:
+            x = self.frozen_text_clip.transformer(x)
+        if not batch_first:
+            x = x.permute(1, 0, 2)
+
+        x = self.frozen_text_clip.ln_final(x).to(self.frozen_text_clip.text_projection.dtype)
+        eot_idx = self.tokenized_prompts.argmax(dim=-1).to(x.device)
+        x = x[torch.arange(self.num_classes, device=x.device), eot_idx]
+        x = x @ self.frozen_text_clip.text_projection
+        return F.normalize(x.float(), dim=-1, eps=1e-6)
 
 
 class FrozenFastCLIPCPL(nn.Module):
@@ -340,6 +421,7 @@ class FrozenFastCLIPCPL(nn.Module):
             projector_layers=cfg.projector_layers,
             alpha_init=cfg.alpha_init,
             beta_init=cfg.beta_init,
+            max_residual_scale=cfg.max_residual_scale,
             temperature=cfg.temperature,
             dropout=cfg.cpl_dropout,
         )
@@ -447,7 +529,21 @@ class EngageCLIPCPL(nn.Module):
         else:
             self.global_prompts = None
 
-        # 3. CPL Stage (c): Multi-level Visual Projector P + Task Adapter A (Eq. 1–3)
+        # 3. CPL Stage (c): CoOp context [u_1..u_{M_t}] + Multi-level Visual Projector P + Task Adapter A
+        if cfg.use_coop_prompt and cfg.num_text_prompts > 0:
+            self.coop_prompter = LearnableClassPromptEncoder(
+                frozen_text_clip=self.frozen_text_clip,
+                tokenizer=self.tokenizer,
+                class_names=cfg.class_names,
+                text_attn_mask=self.text_attn_mask,
+                accepts_attn_mask=self._text_accepts_attn_mask,
+                num_text_prompts=cfg.num_text_prompts,
+            )
+            self.coop_gamma = nn.Parameter(torch.tensor(0.2))
+        else:
+            self.coop_prompter = None
+            self.coop_gamma = None
+
         self.cpl_head = CPLPredictionHead(
             vision_width=self.vision_width,
             embed_dim=self.embed_dim,
@@ -458,6 +554,7 @@ class EngageCLIPCPL(nn.Module):
             projector_layers=cfg.projector_layers,
             alpha_init=cfg.alpha_init,
             beta_init=cfg.beta_init,
+            max_residual_scale=cfg.max_residual_scale,
             temperature=cfg.temperature,
             dropout=cfg.cpl_dropout,
         )
@@ -590,9 +687,19 @@ class EngageCLIPCPL(nn.Module):
                     for _ in range(B)
                     for cname in self.cfg.class_names
                 ]
-            f_t = self.encode_prompt_texts(flat_prompt_texts, frames.device).reshape(B, self.num_classes, self.embed_dim)
+            f_t_raw = self.encode_prompt_texts(flat_prompt_texts, frames.device).reshape(B, self.num_classes, self.embed_dim)
+            f_t = F.normalize(f_t_raw - 0.85 * f_t_raw.mean(dim=1, keepdim=True), dim=-1, eps=1e-6).to(video_emb.dtype)
         else:
             f_t = text_features.to(device=frames.device, dtype=video_emb.dtype)
+
+        if self.coop_prompter is not None and self.coop_gamma is not None:
+            coop_emb = self.coop_prompter()  # (K_cls, D')
+            coop_debias = F.normalize(coop_emb - 0.85 * coop_emb.mean(dim=0, keepdim=True), dim=-1, eps=1e-6)
+            f_t = F.normalize(
+                f_t.float() + 0.25 * torch.tanh(self.coop_gamma.float()) * coop_debias.unsqueeze(0),
+                dim=-1,
+                eps=1e-6,
+            ).to(video_emb.dtype)
 
         return self.cpl_head(video_emb, f_t, multi_level_vis)
 
@@ -615,7 +722,7 @@ class EngageCLIPCPL(nn.Module):
             ("cpl", True): [],
             ("cpl", False): [],
         }
-        no_decay_kw = ("bias", "ln", "norm", "prompts", "embed", "pos", "alpha", "beta", "task_adapter")
+        no_decay_kw = ("bias", "ln", "norm", "prompts", "embed", "pos", "alpha", "beta", "task_adapter", "coop")
 
         for name, p in self.named_parameters():
             if not p.requires_grad:
