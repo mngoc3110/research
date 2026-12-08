@@ -1,22 +1,27 @@
-"""Tái hiện nguyên bản kiến trúc EngageCLIP (Jiang et al., EAAI 2026) — CHƯA tích hợp Concept Block.
+"""Tái hiện chuẩn xác kiến trúc EngageCLIP (Jiang et al., EAAI 2026) — khớp Table 4 & 7 (~46–47M tham số khả huấn).
 
-Bám sát mục 3.2–3.4 và 4.3 bài báo gốc:
-  - Vision Encoder: CLIP ViT-B/32 (`open_clip` pretrained="openai").
+Bám sát mục 3.2–3.4, 4.3 bài báo gốc và hai mã nguồn nền tảng (Vita-CLIP + X-CLIP):
+  - Vision Encoder: CLIP ViT-B/32 (`open_clip` pretrained="openai", fallback OpenAI `clip`).
+      * Theo Mục 3.3.1 ("frozen self-attention layers") & Table 4/7 (47.2M params vs X-CLIP 132M):
+        khóa 12 block Transformer của ViT, mở `ln_post` + `proj` cùng các khối thích ứng video.
   - Text Encoder: 12-layer CLIP Text Transformer (`context_length = 77`), đóng băng hoàn toàn.
   - Temporal Modeling (T.M.):
-      * CTA (Cross-frame Temporal Attention) qua message token sinh từ [CLS] mỗi tầng (Eq. 5).
+      * CTA (Cross-frame Temporal Attention, 12 heads, zero-init `out_proj`) qua message token sinh từ [CLS] (Eq. 5).
       * IIA (Intra-frame Interaction Attention) trong tầng ViT, bỏ message token trước FFN (Eq. 6–7).
-      * Temporal Transformer + AvgPool tạo biểu diễn video `v` (Eq. 3–4).
-  - Video Prompt Learning Module (VPLM):
-      * LFP: T=20 local frame-level prompts có điều kiện theo [CLS] tầng trước (Eq. 8).
-      * GVP: M_v=10 global video-level prompts chèn vào chuỗi token mỗi tầng (Eq. 9–10).
-  - Video-aware Text Prompt Learning Module (VTPLM):
-      * M_t=8 learnable text context vectors `[u_1..u_{M_t}, {label}]` (Eq. 11).
-      * Cross-Attention `MHSA(c, z_bar) + FFN`, cộng residual `c_hat = c + alpha * c_tilde` với `alpha_0 = 0.1` (Eq. 12–13).
+      * Multiframe Integration Transformer (`MIT`: PosEmbed + Pre-LN Transformer + outer residual `+ ori_x`, Eq. 4).
+  - Video Prompt Learning Module (VPLM — Vita-CLIP):
+      * Time embedding + LFP (`T` local frame prompts cộng `cls_prev` và broadcast đủ `T` token sang mọi khung hình, Eq. 8).
+      * GVP (`M_v = 10` global video-level prompts chèn vào chuỗi token mỗi tầng, Eq. 9–10).
+  - Video-aware Text Prompt Learning Module (VTPLM — X-CLIP `VideoSpecificPrompt`):
+      * `M_t = 8` learnable text context vectors `[u_1..u_{M_t}, {label}]` (Eq. 11).
+      * Dedicated `prompts_visual_ln + prompts_visual_proj` chiếu patch tokens không gian-thời gian.
+      * Multi-layer Cross-Attention + FFN (`vtplm_layers = 2`), cộng residual unit-scale `c_hat = c + alpha * normalize(delta)` (Eq. 12–13).
   - Loss: Cosine similarity cross-entropy với nhiệt độ `tau = 0.01` (Eq. 16).
 """
 from __future__ import annotations
 
+import inspect
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +37,52 @@ ENGAGENET_CLASS_NAMES: tuple[str, ...] = (
 )
 
 
+def _load_clip_backbone_and_tokenizer(backbone: str, pretrained: str) -> tuple[Any, Any]:
+    """Ưu tiên `open_clip` (Colab/Kaggle); tự động fallback sang OpenAI `clip` nếu chạy local."""
+    try:
+        import open_clip
+
+        clip_model, _, _ = open_clip.create_model_and_transforms(
+            backbone,
+            pretrained=pretrained,
+            force_quick_gelu=(pretrained == "openai"),
+        )
+        tokenizer = open_clip.get_tokenizer(backbone)
+        return clip_model, tokenizer
+    except ImportError:
+        import clip
+
+        name_map = {
+            "ViT-B-32": "ViT-B/32",
+            "ViT-B-16": "ViT-B/16",
+            "ViT-L-14": "ViT-L/14",
+        }
+        clip_model, _ = clip.load(name_map.get(backbone, backbone), device="cpu", jit=False)
+        clip_model = clip_model.float()
+        if not hasattr(clip_model, "attn_mask"):
+            clip_model.register_buffer("attn_mask", clip_model.build_attention_mask(), persistent=False)
+        if hasattr(clip_model, "visual") and hasattr(clip_model.visual, "transformer"):
+            clip_model.visual.transformer.batch_first = False
+        if hasattr(clip_model, "transformer"):
+            clip_model.transformer.batch_first = False
+        return clip_model, clip.tokenize
+
+
+def _interpolate_temporal_param(param: torch.Tensor, target_t: int, dim: int) -> torch.Tensor:
+    """Nội suy tham số thời gian khi số frame thực tế `T` vượt kích thước mặc định."""
+    cur_t = param.shape[dim]
+    if target_t <= cur_t:
+        return param.narrow(dim, 0, target_t)
+    perm = list(range(param.ndim))
+    perm.remove(dim)
+    perm.append(dim)
+    flat = param.permute(*perm).reshape(-1, 1, cur_t)
+    resized = F.interpolate(flat, size=target_t, mode="linear", align_corners=False)
+    out_shape = [param.shape[i] for i in perm[:-1]] + [target_t]
+    inv_perm = [perm.index(i) for i in range(param.ndim)]
+    return resized.reshape(*out_shape).permute(*inv_perm)
+
+
 @dataclass
 class EngageCLIPConfig:
     backbone: str = "ViT-B-32"
@@ -40,26 +91,40 @@ class EngageCLIPConfig:
     num_global_prompts: int = 10   # M_v = 10 (Fig. 2, EngageCLIP Sec 4.6)
     num_text_prompts: int = 8      # M_t = 8  (Fig. 3, EngageCLIP Sec 4.6)
     temperature: float = 0.01      # tau = 0.01 (Sec 4.3)
+    freeze_vit_backbone: bool = True  # Khóa 12 ViT blocks (Sec 3.3.1 & Table 7 ~47M params)
     use_temporal: bool = True      # T.M.
     use_vplm: bool = True          # VPLM (GVP + LFP)
     use_local_prompts: bool = True
     use_global_prompts: bool = True
     use_vtplm: bool = True         # Video-aware Text Prompt Learning
     alpha_init: float = 0.1        # Eq. 13
-    temporal_heads: int = 8
+    cta_heads: int = 12            # 768 // 64 = 12 heads chuẩn ViT-B
+    temporal_heads: int = 8        # 512 // 64 = 8 heads chuẩn MIT
+    temporal_layers: int = 1
     vtplm_heads: int = 8
+    vtplm_layers: int = 2          # X-CLIP VideoSpecificPrompt mặc định 2 lớp
     dropout: float = 0.1
     class_names: tuple[str, ...] = ENGAGENET_CLASS_NAMES
 
 
 class CrossFrameMessageBlock(nn.Module):
-    """Cross-frame Temporal Attention (CTA) qua message token (Eq. 5)."""
+    """Cross-frame Temporal Attention (CTA) qua message token (Eq. 5) với zero-init đầu ra."""
 
-    def __init__(self, width: int, num_heads: int = 8, dropout: float = 0.1) -> None:
+    def __init__(self, width: int, num_heads: int = 12, dropout: float = 0.1) -> None:
         super().__init__()
         self.msg_proj = nn.Linear(width, width)
         self.ln = nn.LayerNorm(width)
         self.cta = nn.MultiheadAttention(width, num_heads, dropout=dropout, batch_first=True)
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        nn.init.trunc_normal_(self.msg_proj.weight, std=0.02)
+        nn.init.zeros_(self.msg_proj.bias)
+        nn.init.trunc_normal_(self.cta.in_proj_weight, std=0.02)
+        if self.cta.in_proj_bias is not None:
+            nn.init.zeros_(self.cta.in_proj_bias)
+        nn.init.zeros_(self.cta.out_proj.weight)
+        nn.init.zeros_(self.cta.out_proj.bias)
 
     def forward(self, cls_tokens: torch.Tensor) -> torch.Tensor:
         # cls_tokens: (B, T, D)
@@ -69,13 +134,75 @@ class CrossFrameMessageBlock(nn.Module):
         return m + attn_out
 
 
-class VideoAwareTextPrompter(nn.Module):
-    """Video-aware Text Prompt Learning Module (VTPLM, Eq. 12–13)."""
+class _MITBlock(nn.Module):
+    """Một tầng Transformer Pre-LN trong Multiframe Integration Transformer (X-CLIP MIT)."""
 
-    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.1, alpha_init: float = 0.1) -> None:
+    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.ln_1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.ln_2 = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, dim * 4)
+        self.act = nn.GELU()
+        self.drop1 = nn.Dropout(dropout)
+        self.fc2 = nn.Linear(dim * 4, dim)
+        self.drop2 = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        n1 = self.ln_1(x)
+        x = x + self.attn(n1, n1, n1, need_weights=False)[0]
+        h = self.drop1(self.act(self.fc1(self.ln_2(x))))
+        x = x + self.drop2(self.fc2(h))
+        return x
+
+
+class MultiframeIntegrationTransformer(nn.Module):
+    """Tổng hợp đặc trưng chuỗi frame bằng MIT (PosEmbed + Transformer + outer skip `+ ori_x`)."""
+
+    def __init__(
+        self,
+        embed_dim: int = 512,
+        num_frames: int = 20,
+        num_heads: int = 8,
+        num_layers: int = 1,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.pos_embed = nn.Parameter(torch.empty(1, num_frames, embed_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        self.blocks = nn.ModuleList([_MITBlock(embed_dim, num_heads, dropout) for _ in range(num_layers)])
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for blk in self.blocks:
+            nn.init.trunc_normal_(blk.attn.in_proj_weight, std=0.02)
+            if blk.attn.in_proj_bias is not None:
+                nn.init.zeros_(blk.attn.in_proj_bias)
+            nn.init.trunc_normal_(blk.attn.out_proj.weight, std=0.02)
+            nn.init.zeros_(blk.attn.out_proj.bias)
+            nn.init.trunc_normal_(blk.fc1.weight, std=0.02)
+            nn.init.zeros_(blk.fc1.bias)
+            # Zero-init lớp ra cuối để Epoch 1 bảo toàn trung bình đặc trưng CLIP gốc
+            nn.init.zeros_(blk.fc2.weight)
+            nn.init.zeros_(blk.fc2.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, T, D')
+        ori_x = x
+        t_len = x.shape[1]
+        pos = _interpolate_temporal_param(self.pos_embed, t_len, dim=1).to(dtype=x.dtype, device=x.device)
+        h = x + pos
+        for blk in self.blocks:
+            h = blk(h)
+        return (h + ori_x).mean(dim=1)
+
+
+class _VTPLMBlock(nn.Module):
+    """Một khối Cross-Attention + FFN trong Video-aware Text Prompt Learning Module."""
+
+    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.1) -> None:
         super().__init__()
         self.ln_q = nn.LayerNorm(dim)
-        self.ln_kv = nn.LayerNorm(dim)
         self.cross_attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
         self.ln_ffn = nn.LayerNorm(dim)
         self.ffn = nn.Sequential(
@@ -85,15 +212,49 @@ class VideoAwareTextPrompter(nn.Module):
             nn.Linear(dim * 4, dim),
             nn.Dropout(dropout),
         )
+
+    def forward(self, q_text: torch.Tensor, kv_visual: torch.Tensor) -> torch.Tensor:
+        q = self.ln_q(q_text)
+        x = q_text + self.cross_attn(q, kv_visual, kv_visual, need_weights=False)[0]
+        x = x + self.ffn(self.ln_ffn(x))
+        return x
+
+
+class VideoAwareTextPrompter(nn.Module):
+    """Video-aware Text Prompt Learning Module (VTPLM, Eq. 12–13 & X-CLIP VideoSpecificPrompt)."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 8,
+        num_layers: int = 2,
+        dropout: float = 0.1,
+        alpha_init: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.norm_kv = nn.LayerNorm(dim)
+        self.blocks = nn.ModuleList([_VTPLMBlock(dim, num_heads=num_heads, dropout=dropout) for _ in range(num_layers)])
         self.alpha = nn.Parameter(torch.full((dim,), float(alpha_init)))
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.zeros_(m.bias)
+                nn.init.ones_(m.weight)
 
     def forward(self, text_emb: torch.Tensor, visual_tokens: torch.Tensor) -> torch.Tensor:
         # text_emb: (B, K, D'), visual_tokens: (B, N, D')
-        q = self.ln_q(text_emb)
-        kv = self.ln_kv(visual_tokens)
-        c_bar = text_emb + self.cross_attn(q, kv, kv, need_weights=False)[0]
-        c_tilde = c_bar + self.ffn(self.ln_ffn(c_bar))
-        return text_emb + self.alpha * c_tilde
+        kv = self.norm_kv(visual_tokens)
+        delta = text_emb
+        for blk in self.blocks:
+            delta = blk(delta, kv)
+        delta_unit = F.normalize(delta.float(), dim=-1).to(text_emb.dtype)
+        return text_emb + self.alpha * delta_unit
 
 
 class FrozenTextPromptEncoder(nn.Module):
@@ -111,13 +272,14 @@ class FrozenTextPromptEncoder(nn.Module):
         self.num_classes = len(self.class_names)
         self.num_text_prompts = int(num_text_prompts)
 
-        # Lưu giữ các thành phần text encoder của open_clip và đóng băng toàn bộ
+        # Lưu giữ các thành phần text encoder của CLIP và đóng băng toàn bộ
         self.token_embedding = clip_model.token_embedding
         self.positional_embedding = clip_model.positional_embedding
         self.transformer = clip_model.transformer
         self.ln_final = clip_model.ln_final
         self.text_projection = clip_model.text_projection
         self.register_buffer("attn_mask", clip_model.attn_mask.clone(), persistent=False)
+        self._accepts_attn_mask = "attn_mask" in inspect.signature(self.transformer.forward).parameters
 
         for p in self.parameters():
             p.requires_grad = False
@@ -144,11 +306,13 @@ class FrozenTextPromptEncoder(nn.Module):
         x = torch.cat([self.token_prefix, ctx, self.token_suffix], dim=1)  # (K, 77, ctx_dim)
         x = x + self.positional_embedding.to(x.dtype)
 
-        # open_clip >= 2.26 (gồm 4.x) mặc định batch_first=True (NLD); chỉ bản cũ mới đặt rõ batch_first=False
         batch_first = bool(getattr(self.transformer, "batch_first", True))
         if not batch_first:
             x = x.permute(1, 0, 2)  # NLD -> LND
-        x = self.transformer(x, attn_mask=self.attn_mask.to(x.device))
+        if self._accepts_attn_mask:
+            x = self.transformer(x, attn_mask=self.attn_mask.to(x.device))
+        else:
+            x = self.transformer(x)
         if not batch_first:
             x = x.permute(1, 0, 2)  # LND -> NLD
 
@@ -160,54 +324,58 @@ class FrozenTextPromptEncoder(nn.Module):
 
 
 class EngageCLIP(nn.Module):
-    """Full EngageCLIP model matching Jiang et al. (EAAI 2026)."""
+    """Full EngageCLIP model matching Jiang et al. (EAAI 2026) ~46–47M trainable params."""
 
     def __init__(self, cfg: EngageCLIPConfig, clip_model: Any | None = None, tokenizer: Any | None = None) -> None:
         super().__init__()
         self.cfg = cfg
 
         if clip_model is None or tokenizer is None:
-            import open_clip
-
-            clip_model, _, _ = open_clip.create_model_and_transforms(
-                cfg.backbone,
-                pretrained=cfg.pretrained,
-                force_quick_gelu=(cfg.pretrained == "openai"),
-            )
-            tokenizer = open_clip.get_tokenizer(cfg.backbone)
+            clip_model, tokenizer = _load_clip_backbone_and_tokenizer(cfg.backbone, cfg.pretrained)
 
         self.visual = clip_model.visual
         self.vision_width = int(self.visual.conv1.out_channels)
         self.embed_dim = int(self.visual.proj.shape[1]) if self.visual.proj is not None else self.vision_width
         self.num_layers = len(self.visual.transformer.resblocks)
 
-        # 1. Cross-frame Temporal Attention (CTA) mỗi tầng ViT (Eq. 5)
+        # Khóa 12 block Transformer ViT (Sec 3.3.1 & Table 7 ~47.2M params); giữ ln_post & proj khả huấn
+        if cfg.freeze_vit_backbone:
+            for name, p in self.visual.named_parameters():
+                if not name.startswith(("ln_post", "proj")):
+                    p.requires_grad = False
+
+        cta_heads = cfg.cta_heads if self.vision_width % cfg.cta_heads == 0 else cfg.temporal_heads
+        patch_k = tuple(self.visual.conv1.kernel_size)
+        patch_area = int(patch_k[0] * patch_k[1])
+        vpt_bound = math.sqrt(6.0 / float(3 * patch_area + self.vision_width))
+
+        # 1. Cross-frame Temporal Attention (CTA, Eq. 5) + Multiframe Integration Transformer (Eq. 4)
         if cfg.use_temporal:
             self.cta_blocks = nn.ModuleList(
-                [CrossFrameMessageBlock(self.vision_width, num_heads=cfg.temporal_heads, dropout=cfg.dropout)
+                [CrossFrameMessageBlock(self.vision_width, num_heads=cta_heads, dropout=cfg.dropout)
                  for _ in range(self.num_layers)]
             )
-            self.temporal_pos_embed = nn.Parameter(torch.zeros(1, cfg.num_frames, self.embed_dim))
-            nn.init.normal_(self.temporal_pos_embed, std=0.02)
-            enc_layer = nn.TransformerEncoderLayer(
-                d_model=self.embed_dim,
-                nhead=cfg.temporal_heads,
-                dim_feedforward=self.embed_dim * 4,
+            self.temporal_head = MultiframeIntegrationTransformer(
+                embed_dim=self.embed_dim,
+                num_frames=cfg.num_frames,
+                num_heads=cfg.temporal_heads,
+                num_layers=cfg.temporal_layers,
                 dropout=cfg.dropout,
-                activation="gelu",
-                batch_first=True,
-                norm_first=True,
             )
-            self.temporal_head = nn.TransformerEncoder(enc_layer, num_layers=1, enable_nested_tensor=False)
         else:
             self.cta_blocks = None
-            self.temporal_pos_embed = None
             self.temporal_head = None
+
+        # Time embedding chuẩn Vita-CLIP thêm trước các block ViT khi bật temporal hoặc VPLM
+        if cfg.use_temporal or cfg.use_vplm:
+            self.time_embed = nn.Parameter(torch.zeros(1, cfg.num_frames, 1, self.vision_width))
+        else:
+            self.time_embed = None
 
         # 2. Video Prompt Learning Module: Local Frame Prompts (LFP) + Global Video Prompts (GVP) (Eq. 8–10)
         if cfg.use_vplm and cfg.use_local_prompts:
             self.local_prompts = nn.Parameter(torch.empty(self.num_layers, cfg.num_frames, self.vision_width))
-            nn.init.normal_(self.local_prompts, std=0.02)
+            nn.init.uniform_(self.local_prompts, -vpt_bound, vpt_bound)
         else:
             self.local_prompts = None
 
@@ -215,7 +383,7 @@ class EngageCLIP(nn.Module):
             self.global_prompts = nn.Parameter(
                 torch.empty(self.num_layers, cfg.num_global_prompts, self.vision_width)
             )
-            nn.init.normal_(self.global_prompts, std=0.02)
+            nn.init.uniform_(self.global_prompts, -vpt_bound, vpt_bound)
         else:
             self.global_prompts = None
 
@@ -227,21 +395,27 @@ class EngageCLIP(nn.Module):
             num_text_prompts=cfg.num_text_prompts,
         )
 
-        # 4. Video-aware Text Prompt Learning Module (Eq. 12–13)
+        # 4. Video-aware Text Prompt Learning Module (Eq. 12–13 + X-CLIP spatial visual projection)
         if cfg.use_vtplm:
+            self.prompts_visual_ln = nn.LayerNorm(self.vision_width)
+            self.prompts_visual_proj = nn.Parameter(torch.empty(self.vision_width, self.embed_dim))
+            nn.init.trunc_normal_(self.prompts_visual_proj, std=0.02)
             self.vtplm = VideoAwareTextPrompter(
                 dim=self.embed_dim,
                 num_heads=cfg.vtplm_heads,
+                num_layers=cfg.vtplm_layers,
                 dropout=cfg.dropout,
                 alpha_init=cfg.alpha_init,
             )
         else:
+            self.prompts_visual_ln = None
+            self.prompts_visual_proj = None
             self.vtplm = None
 
         self.temperature = float(cfg.temperature)
 
     def _run_resblock_attn(self, block: nn.Module, x_nld: torch.Tensor) -> torch.Tensor:
-        """Apply CLIP ResidualAttentionBlock's pretrained self-attention safely across open_clip versions."""
+        """Apply CLIP ResidualAttentionBlock's pretrained self-attention safely across open_clip & openai clip."""
         batch_first = bool(getattr(self.visual.transformer, "batch_first", True))
         x_in = x_nld if batch_first else x_nld.permute(1, 0, 2)
         x_ln = block.ln_1(x_in)
@@ -261,16 +435,19 @@ class EngageCLIP(nn.Module):
         return out if batch_first else out.permute(1, 0, 2)
 
     def encode_video(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode video frames `(B, T, 3, H, W)` -> `(video_emb (B, D'), spatial_avg (B, N, D'))`."""
+        """Encode video frames `(B, T, 3, H, W)` -> `(video_emb (B, D'), spatial_avg (B, N_patch, D'))`."""
         B, T, C, H, W = frames.shape
         x = frames.reshape(B * T, C, H, W)
 
-        # Patch embedding + [CLS] + spatial positional embedding (Eq. 1)
+        # Patch embedding + [CLS] + spatial positional embedding + temporal embedding (Eq. 1)
         x = self.visual.conv1(x)  # (BT, D, gh, gw)
         x = x.reshape(B * T, self.vision_width, -1).permute(0, 2, 1)  # (BT, N_patch, D)
         cls_tok = self.visual.class_embedding.to(x.dtype).view(1, 1, -1).expand(B * T, 1, -1)
         x = torch.cat([cls_tok, x], dim=1)  # (BT, 1 + N_patch, D)
         x = x + self.visual.positional_embedding.to(x.dtype).unsqueeze(0)
+        if self.time_embed is not None:
+            te = _interpolate_temporal_param(self.time_embed, T, dim=1).to(dtype=x.dtype, device=x.device)
+            x = (x.reshape(B, T, -1, self.vision_width) + te).reshape(B * T, -1, self.vision_width)
         x = self.visual.ln_pre(x)
 
         num_base_tokens = x.shape[1]
@@ -284,10 +461,12 @@ class EngageCLIP(nn.Module):
                 msg_hat = self.cta_blocks[l_idx](cls_prev)  # (B, T, D)
                 extras.append(msg_hat.reshape(B * T, 1, self.vision_width))
 
-            # Local Frame-Level Prompt conditioned on [CLS] (Eq. 8)
+            # Local Frame-Level Prompts (Eq. 8 & Vita-CLIP): broadcast đủ T tokens sang mọi frame
             if self.local_prompts is not None:
-                l_tok = self.local_prompts[l_idx, :T, :].unsqueeze(0) + cls_prev  # (B, T, D)
-                extras.append(l_tok.reshape(B * T, 1, self.vision_width))
+                l_base = _interpolate_temporal_param(self.local_prompts[l_idx], T, dim=0)  # (T, D)
+                l_all = l_base.unsqueeze(0) + cls_prev  # (B, T, D)
+                l_tok = l_all.unsqueeze(1).expand(B, T, T, self.vision_width).reshape(B * T, T, self.vision_width)
+                extras.append(l_tok)
 
             # Global Video-Level Prompts (Eq. 9)
             if self.global_prompts is not None:
@@ -304,27 +483,27 @@ class EngageCLIP(nn.Module):
 
             x = self._run_resblock_mlp(block, x)
 
-        # Chiếu từ D -> D'
-        x_post = self.visual.ln_post(x)
+        # Chiếu [CLS] qua ln_post @ visual.proj (Eq. 3)
+        cls_post = self.visual.ln_post(x[:, 0, :])
         if self.visual.proj is not None:
-            proj_w = self.visual.proj.to(x_post.dtype)
-            h_tokens = x_post @ proj_w  # (BT, 1 + N_patch, D')
+            h_cls = cls_post @ self.visual.proj.to(cls_post.dtype)
         else:
-            h_tokens = x_post
+            h_cls = cls_post
+        h_cls = h_cls.reshape(B, T, self.embed_dim)  # (B, T, D')
 
-        h_tokens = h_tokens.reshape(B, T, num_base_tokens, self.embed_dim)
-        h_cls = h_tokens[:, :, 0, :]  # (B, T, D')
-
-        # Temporal modeling + AvgPool (Eq. 4)
-        if self.temporal_head is not None and self.temporal_pos_embed is not None:
-            h_seq = h_cls + self.temporal_pos_embed[:, :T, :]
-            h_seq = self.temporal_head(h_seq)
-            video_emb = h_seq.mean(dim=1)
+        # Multiframe Integration Transformer + AvgPool (Eq. 4)
+        if self.temporal_head is not None:
+            video_emb = self.temporal_head(h_cls)
         else:
             video_emb = h_cls.mean(dim=1)
 
-        # Trung bình không gian theo trục thời gian z_bar (Eq. 12)
-        spatial_avg = h_tokens.mean(dim=1)  # (B, 1 + N_patch, D')
+        # Chiếu patch tokens riêng cho VTPLM (X-CLIP prompts_visual_ln + prompts_visual_proj)
+        if self.prompts_visual_ln is not None and self.prompts_visual_proj is not None:
+            sp_tokens = self.prompts_visual_ln(x[:, 1:, :]) @ self.prompts_visual_proj.to(x.dtype)
+            spatial_avg = sp_tokens.reshape(B, T, -1, self.embed_dim).mean(dim=1)
+        else:
+            spatial_avg = h_cls
+
         return video_emb, spatial_avg
 
     def forward(self, frames: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -344,33 +523,69 @@ class EngageCLIP(nn.Module):
 
     def get_optimizer_param_groups(
         self,
-        lr_vision: float = 1e-5,
-        lr_temporal: float = 1e-2,
-        lr_prompts: float = 1e-3,
-        weight_decay: float = 1e-4,
+        lr_vision: float = 5e-5,
+        lr_temporal: float = 2e-4,
+        lr_prompts: float = 5e-4,
+        weight_decay: float = 1e-2,
     ) -> list[dict[str, Any]]:
-        """Tách đúng 3 nhóm LR phân tầng như EngageCLIP Sec 4.3."""
-        vision_params: list[nn.Parameter] = []
-        temporal_params: list[nn.Parameter] = []
-        prompt_params: list[nn.Parameter] = []
+        """Tách 3 tier LR (`vision`, `temporal`, `prompts`) kèm nhánh `decay`/`no_decay` cho AdamW."""
+        buckets: dict[tuple[str, bool], list[nn.Parameter]] = {
+            ("vision", True): [],
+            ("vision", False): [],
+            ("temporal", True): [],
+            ("temporal", False): [],
+            ("prompts", True): [],
+            ("prompts", False): [],
+        }
+        no_decay_kw = ("bias", "ln", "norm", "prompts", "embed", "pos", "ctx", "alpha")
 
         for name, p in self.named_parameters():
             if not p.requires_grad:
                 continue
             if name.startswith("visual."):
-                vision_params.append(p)
-            elif name.startswith(("cta_blocks.", "temporal_head.", "temporal_pos_embed")):
-                temporal_params.append(p)
+                tier = "vision"
+            elif name.startswith(("cta_blocks.", "temporal_head.")):
+                tier = "temporal"
             else:
-                prompt_params.append(p)
+                tier = "prompts"
 
+            is_no_decay = (
+                p.ndim < 2
+                or (
+                    name != "prompts_visual_proj"
+                    and any(kw in name.lower() for kw in no_decay_kw)
+                )
+            )
+            buckets[(tier, not is_no_decay)].append(p)
+
+        lr_map = {
+            "vision": float(lr_vision),
+            "temporal": float(lr_temporal),
+            "prompts": float(lr_prompts),
+        }
         groups: list[dict[str, Any]] = []
-        if vision_params:
-            groups.append({"params": vision_params, "lr": lr_vision, "weight_decay": weight_decay, "name": "vision"})
-        if temporal_params:
-            groups.append({"params": temporal_params, "lr": lr_temporal, "weight_decay": weight_decay, "name": "temporal"})
-        if prompt_params:
-            groups.append({"params": prompt_params, "lr": lr_prompts, "weight_decay": weight_decay, "name": "prompts"})
+        for tier in ("vision", "temporal", "prompts"):
+            lr_val = lr_map[tier]
+            if buckets[(tier, True)]:
+                groups.append(
+                    {
+                        "params": buckets[(tier, True)],
+                        "lr": lr_val,
+                        "base_lr": lr_val,
+                        "weight_decay": float(weight_decay),
+                        "name": f"{tier}_decay",
+                    }
+                )
+            if buckets[(tier, False)]:
+                groups.append(
+                    {
+                        "params": buckets[(tier, False)],
+                        "lr": lr_val,
+                        "base_lr": lr_val,
+                        "weight_decay": 0.0,
+                        "name": f"{tier}_nodecay",
+                    }
+                )
         return groups
 
     def count_trainable_parameters(self) -> int:

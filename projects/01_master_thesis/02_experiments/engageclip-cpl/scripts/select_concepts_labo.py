@@ -38,6 +38,11 @@ from scipy.stats import f_oneway
 from sklearn.feature_selection import mutual_info_classif
 from tqdm.auto import tqdm
 
+try:
+    from scripts.engageclip_cpl_model import _load_clip_backbone_and_tokenizer
+except ImportError:
+    from engageclip_cpl_model import _load_clip_backbone_and_tokenizer
+
 # Từ khóa ngoài khung ảnh cắt mặt 224x224 hoặc động học vi mô / âm thanh không nhìn rõ qua frame
 UNOBSERVABLE_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\b(phone|laptop|keyboard|notebook|desk|chair|shoulder|shoulders)\b", "outside_face_crop"),
@@ -271,12 +276,7 @@ def run_select_concepts(
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if clip_model is None or tokenizer is None:
-        import open_clip
-
-        clip_model, _, _ = open_clip.create_model_and_transforms(
-            backbone, pretrained=pretrained, force_quick_gelu=(pretrained == "openai")
-        )
-        tokenizer = open_clip.get_tokenizer(backbone)
+        clip_model, tokenizer = _load_clip_backbone_and_tokenizer(backbone, pretrained)
 
     df_scores, t_embs = score_concepts_on_train(
         concepts=stage1_kept,

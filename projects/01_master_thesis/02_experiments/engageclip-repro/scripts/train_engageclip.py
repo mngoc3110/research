@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -269,6 +270,24 @@ def _trainable_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     return {k: v.detach().cpu() for k, v in model.state_dict().items() if k in trainable_keys}
 
 
+def _set_warmup_cosine_lr(
+    optimizer: torch.optim.Optimizer,
+    cur_step: int,
+    total_steps: int,
+    warmup_steps: int,
+    min_lr_ratio: float = 0.01,
+) -> None:
+    if warmup_steps > 0 and cur_step <= warmup_steps:
+        factor = 0.1 + 0.9 * (float(cur_step) / float(warmup_steps))
+    else:
+        denom = max(total_steps - warmup_steps, 1)
+        progress = min(max(float(cur_step - warmup_steps) / float(denom), 0.0), 1.0)
+        factor = min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    for pg in optimizer.param_groups:
+        base_lr = float(pg.get("base_lr", pg["lr"]))
+        pg["lr"] = base_lr * factor
+
+
 def train_one_run(
     run_name: str,
     df_train: pd.DataFrame,
@@ -281,10 +300,11 @@ def train_one_run(
     epochs: int = 50,
     batch_size: int = 8,
     grad_accum: int = 4,
-    lr_vision: float = 1e-5,
-    lr_temporal: float = 1e-2,
-    lr_prompts: float = 1e-3,
-    weight_decay: float = 1e-4,
+    lr_vision: float = 5e-5,
+    lr_temporal: float = 2e-4,
+    lr_prompts: float = 5e-4,
+    weight_decay: float = 1e-2,
+    warmup_epochs: int = 3,
     use_amp: bool = True,
     use_class_weight: bool = False,
     dual_train_views: bool = True,
@@ -335,8 +355,11 @@ def train_one_run(
     param_groups = model.get_optimizer_param_groups(
         lr_vision=lr_vision, lr_temporal=lr_temporal, lr_prompts=lr_prompts, weight_decay=weight_decay
     )
-    optimizer = torch.optim.SGD(param_groups, momentum=0.9)
-    scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[30, 40], gamma=0.1)
+    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), eps=1e-8)
+    updates_per_epoch = max(math.ceil(len(dl_train) / max(grad_accum, 1)), 1)
+    total_opt_steps = max(epochs * updates_per_epoch, 1)
+    warmup_steps = min(max(warmup_epochs, 0) * updates_per_epoch, total_opt_steps // 2)
+    global_opt_step = 0
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
 
     last_ckpt = run_dir / "checkpoint_last.pt"
@@ -350,14 +373,19 @@ def train_one_run(
     if resume and last_ckpt.is_file():
         ckpt = torch.load(last_ckpt, map_location=device)
         model.load_state_dict(ckpt["model"], strict=False)
-        optimizer.load_state_dict(ckpt["optimizer"])
-        scheduler.load_state_dict(ckpt["scheduler"])
-        if "scaler" in ckpt:
-            scaler.load_state_dict(ckpt["scaler"])
         start_epoch = int(ckpt["epoch"]) + 1
         best_val_acc = float(ckpt.get("best_val_acc", -1.0))
         best_epoch = int(ckpt.get("best_epoch", 0))
         history = list(ckpt.get("history", []))
+        global_opt_step = int(ckpt.get("global_opt_step", (start_epoch - 1) * updates_per_epoch))
+        if "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        try:
+            if ckpt.get("optimizer") is not None:
+                optimizer.load_state_dict(ckpt["optimizer"])
+        except Exception as exc:
+            print(f"[Resume] Khởi tạo lại AdamW optimizer từ checkpoint cũ ({exc})")
+        _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
         prep_bar.update(1)
         prep_bar.close()
         print(f"[Resume] {run_name}: tiếp tục từ epoch {start_epoch}/{epochs} (best val acc={best_val_acc:.2f}% @ ep {best_epoch})")
@@ -373,7 +401,6 @@ def train_one_run(
         n_steps = 0
 
         pbar = tqdm(dl_train, desc=f"{run_name} | Ep {epoch:02d}/{epochs}", leave=False)
-        opt_applied = False
         for step, (frames, targets) in enumerate(pbar, start=1):
             frames = frames.to(device, non_blocking=True)
             frames = train_aug(frames)
@@ -388,19 +415,16 @@ def train_one_run(
             n_steps += 1
 
             if step % grad_accum == 0 or step == len(dl_train):
-                prev_scale = scaler.get_scale()
+                global_opt_step += 1
+                _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 scaler.step(optimizer)
                 scaler.update()
-                if scaler.get_scale() >= prev_scale:
-                    opt_applied = True
                 optimizer.zero_grad(set_to_none=True)
 
             pbar.set_postfix(loss=f"{running_loss / n_steps:.4f}")
 
-        if opt_applied:
-            scheduler.step()
         val_metrics = evaluate(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}", eval_aug=eval_aug)
         ep_row = {
             "epoch": epoch,
@@ -423,7 +447,7 @@ def train_one_run(
                     "epoch": epoch,
                     "model": _trainable_state_dict(model),
                     "optimizer": optimizer.state_dict(),
-                    "scheduler": scheduler.state_dict(),
+                    "global_opt_step": global_opt_step,
                     "scaler": scaler.state_dict(),
                     "best_val_acc": best_val_acc,
                     "best_epoch": best_epoch,
@@ -534,9 +558,9 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4, help="batch_size * grad_accum = 32 đúng bài gốc")
-    parser.add_argument("--lr-vision", type=float, default=1e-5)
-    parser.add_argument("--lr-temporal", type=float, default=1e-2)
-    parser.add_argument("--lr-prompts", type=float, default=1e-3)
+    parser.add_argument("--lr-vision", type=float, default=5e-5)
+    parser.add_argument("--lr-temporal", type=float, default=2e-4)
+    parser.add_argument("--lr-prompts", type=float, default=5e-4)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--use-class-weight", action="store_true")
     parser.add_argument("--no-dual-views", action="store_true")

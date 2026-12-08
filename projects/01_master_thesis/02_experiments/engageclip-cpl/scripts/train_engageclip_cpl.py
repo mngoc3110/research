@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -37,7 +38,12 @@ try:
         build_visual_concept_cache,
         extract_frozen_clip_multi_features,
     )
-    from scripts.engageclip_cpl_model import EngageCLIPCPL, EngageCLIPCPLConfig, FrozenFastCLIPCPL
+    from scripts.engageclip_cpl_model import (
+        EngageCLIPCPL,
+        EngageCLIPCPLConfig,
+        FrozenFastCLIPCPL,
+        _load_clip_backbone_and_tokenizer,
+    )
 except ImportError:
     from cpl_concept_cache import (
         CLIP_MEAN,
@@ -47,7 +53,12 @@ except ImportError:
         build_visual_concept_cache,
         extract_frozen_clip_multi_features,
     )
-    from engageclip_cpl_model import EngageCLIPCPL, EngageCLIPCPLConfig, FrozenFastCLIPCPL
+    from engageclip_cpl_model import (
+        EngageCLIPCPL,
+        EngageCLIPCPLConfig,
+        FrozenFastCLIPCPL,
+        _load_clip_backbone_and_tokenizer,
+    )
 
 
 def set_seed(seed: int) -> None:
@@ -247,9 +258,16 @@ def train_one_fast_frozen_run(
     else:
         criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
-    # Đúng optimizer AdamW + CosineAnnealingLR (tách no_decay cho alpha, beta, bias, LayerNorm)
-    decay_p = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
-    nodecay_p = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
+    # Đúng optimizer AdamW + CosineAnnealingLR (tách no_decay cho alpha, beta, pos, task_adapter, bias, LayerNorm)
+    no_decay_kw = ("bias", "ln", "norm", "pos", "task_adapter", "alpha", "beta")
+    decay_p = [
+        p for n, p in model.named_parameters()
+        if p.requires_grad and p.ndim >= 2 and not any(kw in n.lower() for kw in no_decay_kw)
+    ]
+    nodecay_p = [
+        p for n, p in model.named_parameters()
+        if p.requires_grad and (p.ndim < 2 or any(kw in n.lower() for kw in no_decay_kw))
+    ]
     opt_groups = []
     if decay_p:
         opt_groups.append({"params": decay_p, "weight_decay": weight_decay})
@@ -284,7 +302,7 @@ def train_one_fast_frozen_run(
             )
             loss = criterion(out["logits"], targets.to(device, non_blocking=True))
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
             optimizer.step()
             running_loss += float(loss.item())
             n_steps += 1
@@ -523,6 +541,24 @@ def evaluate_cpl(
     return metrics, per_clip
 
 
+def _set_warmup_cosine_lr(
+    optimizer: torch.optim.Optimizer,
+    cur_step: int,
+    total_steps: int,
+    warmup_steps: int,
+    min_lr_ratio: float = 0.01,
+) -> None:
+    if warmup_steps > 0 and cur_step <= warmup_steps:
+        factor = 0.1 + 0.9 * (float(cur_step) / float(warmup_steps))
+    else:
+        denom = max(total_steps - warmup_steps, 1)
+        progress = min(max(float(cur_step - warmup_steps) / float(denom), 0.0), 1.0)
+        factor = min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    for pg in optimizer.param_groups:
+        base_lr = float(pg.get("base_lr", pg["lr"]))
+        pg["lr"] = base_lr * factor
+
+
 def train_one_cpl_run(
     run_name: str,
     df_train: pd.DataFrame,
@@ -537,16 +573,17 @@ def train_one_cpl_run(
     epochs: int = 50,
     batch_size: int = 8,
     grad_accum: int = 4,
-    lr_vision: float = 1e-5,
-    lr_temporal: float = 1e-2,
-    lr_cpl: float = 1e-3,
-    weight_decay: float = 1e-4,
+    lr_vision: float = 5e-5,
+    lr_temporal: float = 2e-4,
+    lr_cpl: float = 5e-4,
+    weight_decay: float = 1e-2,
     use_amp: bool = True,
     use_class_weight: bool = False,
     dual_train_views: bool = True,
     num_workers: int = 0,
     resume: bool = True,
     keep_best_ckpt: bool = False,
+    warmup_epochs: int = 3,
 ) -> dict[str, Any]:
     set_seed(seed)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -587,13 +624,14 @@ def train_one_cpl_run(
     else:
         criterion = nn.CrossEntropyLoss()
 
-    video_groups, cpl_groups = model.get_video_and_cpl_param_groups(
-        lr_vision=lr_vision, lr_temporal=lr_temporal, lr_vplm=lr_cpl, lr_cpl=lr_cpl, weight_decay=weight_decay
+    param_groups = model.get_optimizer_param_groups(
+        lr_vision=lr_vision, lr_temporal=lr_temporal, lr_cpl=lr_cpl, weight_decay=weight_decay
     )
-    opt_video = torch.optim.SGD(video_groups, momentum=0.9) if video_groups else None
-    sched_video = torch.optim.lr_scheduler.MultiStepLR(opt_video, milestones=[30, 40], gamma=0.1) if opt_video else None
-    opt_cpl = torch.optim.AdamW(cpl_groups, lr=lr_cpl) if cpl_groups else None
-    sched_cpl = torch.optim.lr_scheduler.CosineAnnealingLR(opt_cpl, T_max=max(epochs, 1)) if opt_cpl else None
+    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), eps=1e-8)
+    updates_per_epoch = max(math.ceil(len(dl_train) / max(grad_accum, 1)), 1)
+    total_opt_steps = max(epochs * updates_per_epoch, 1)
+    warmup_steps = min(max(warmup_epochs, 0) * updates_per_epoch, total_opt_steps // 2)
+    global_opt_step = 0
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and device.type == "cuda")
 
     last_ckpt = run_dir / "checkpoint_last.pt"
@@ -611,28 +649,15 @@ def train_one_cpl_run(
         best_val_acc = float(ckpt.get("best_val_acc", -1.0))
         best_epoch = int(ckpt.get("best_epoch", 0))
         history = list(ckpt.get("history", []))
+        global_opt_step = int(ckpt.get("global_opt_step", (start_epoch - 1) * updates_per_epoch))
         if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         try:
-            if opt_video is not None and ckpt.get("optimizer") is not None:
-                opt_video.load_state_dict(ckpt["optimizer"])
-            if sched_video is not None and ckpt.get("scheduler") is not None:
-                sched_video.load_state_dict(ckpt["scheduler"])
+            if ckpt.get("optimizer") is not None:
+                optimizer.load_state_dict(ckpt["optimizer"])
         except Exception as exc:
-            print(f"[Resume] Khởi tạo lại Video optimizer/scheduler từ checkpoint cũ ({exc})")
-            if sched_video is not None:
-                for _ in range(start_epoch - 1):
-                    sched_video.step()
-        try:
-            if opt_cpl is not None and ckpt.get("optimizer_cpl") is not None:
-                opt_cpl.load_state_dict(ckpt["optimizer_cpl"])
-            if sched_cpl is not None and ckpt.get("scheduler_cpl") is not None:
-                sched_cpl.load_state_dict(ckpt["scheduler_cpl"])
-        except Exception as exc:
-            print(f"[Resume] Khởi tạo lại CPL AdamW/scheduler từ checkpoint cũ ({exc})")
-            if sched_cpl is not None:
-                for _ in range(start_epoch - 1):
-                    sched_cpl.step()
+            print(f"[Resume] Khởi tạo lại AdamW optimizer từ checkpoint cũ ({exc})")
+        _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
         prep_bar.update(1)
         prep_bar.close()
         print(f"[Resume] {run_name}: tiếp tục từ epoch {start_epoch}/{epochs}")
@@ -643,13 +668,9 @@ def train_one_cpl_run(
     t0 = time.time()
     for epoch in range(start_epoch, epochs + 1):
         model.train()
-        if opt_video is not None:
-            opt_video.zero_grad(set_to_none=True)
-        if opt_cpl is not None:
-            opt_cpl.zero_grad(set_to_none=True)
+        optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
         n_steps = 0
-        opt_applied = False
 
         pbar = tqdm(dl_train, desc=f"{run_name} | Ep {epoch:02d}/{epochs}", leave=False)
         for step, (frames, text_feats, targets, _) in enumerate(pbar, start=1):
@@ -667,31 +688,15 @@ def train_one_cpl_run(
             n_steps += 1
 
             if step % grad_accum == 0 or step == len(dl_train):
-                prev_scale = scaler.get_scale()
-                if opt_video is not None:
-                    scaler.unscale_(opt_video)
-                if opt_cpl is not None:
-                    scaler.unscale_(opt_cpl)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                if opt_video is not None:
-                    scaler.step(opt_video)
-                if opt_cpl is not None:
-                    scaler.step(opt_cpl)
+                global_opt_step += 1
+                _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                scaler.step(optimizer)
                 scaler.update()
-                if scaler.get_scale() >= prev_scale:
-                    opt_applied = True
-                if opt_video is not None:
-                    opt_video.zero_grad(set_to_none=True)
-                if opt_cpl is not None:
-                    opt_cpl.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=True)
 
             pbar.set_postfix(loss=f"{running_loss / n_steps:.4f}")
-
-        if opt_applied:
-            if sched_video is not None:
-                sched_video.step()
-            if sched_cpl is not None:
-                sched_cpl.step()
 
         val_metrics, _ = evaluate_cpl(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}", eval_aug=eval_aug)
         ep_row = {
@@ -714,10 +719,8 @@ def train_one_cpl_run(
                 {
                     "epoch": epoch,
                     "model": _trainable_state_dict(model),
-                    "optimizer": opt_video.state_dict() if opt_video is not None else None,
-                    "scheduler": sched_video.state_dict() if sched_video is not None else None,
-                    "optimizer_cpl": opt_cpl.state_dict() if opt_cpl is not None else None,
-                    "scheduler_cpl": sched_cpl.state_dict() if sched_cpl is not None else None,
+                    "optimizer": optimizer.state_dict(),
+                    "global_opt_step": global_opt_step,
                     "scaler": scaler.state_dict(),
                     "best_val_acc": best_val_acc,
                     "best_epoch": best_epoch,
@@ -849,8 +852,6 @@ def run_engageclip_cpl_suite(
       trích feature 1 lần (~6–8 phút trên T4), sau đó train mỗi run 50 epoch chỉ ~1–2 phút.
     - `mode="e2e_vplm"`: chạy toàn bộ Video Branch End-to-End (ViT + CTA + VPLM) từ ảnh mặt 224x224.
     """
-    import open_clip
-
     faces_dir = faces_root / "faces_npz"
     splits_dir = faces_root / "splits"
     out_root.mkdir(parents=True, exist_ok=True)
@@ -858,19 +859,16 @@ def run_engageclip_cpl_suite(
 
     init_bar = tqdm(total=2, desc="Nạp CLIP ViT-B/32 & Feature Cache", leave=False)
     init_bar.set_postfix_str("1/2 Nạp CLIP ViT-B/32")
-    clip_model, _, _ = open_clip.create_model_and_transforms(
-        "ViT-B-32", pretrained="openai", force_quick_gelu=True
-    )
-    tokenizer = open_clip.get_tokenizer("ViT-B-32")
+    clip_model, tokenizer = _load_clip_backbone_and_tokenizer("ViT-B-32", "openai")
     init_bar.update(1)
 
     init_bar.set_postfix_str("2/2 Đọc/trích frozen_clip_features.pt")
     df_off = pd.read_csv(splits_dir / "official_94_11_28.csv")
-    all_cids = [cid for cid in tqdm(df_off["clip_id"].tolist(), desc="Kiểm tra .npz", leave=False) if (faces_dir / f"{cid}.npz").is_file()]
     feat_cache_path = Path(feat_cache_path) if feat_cache_path is not None else (out_root / "frozen_clip_features.pt")
     if resume and feat_cache_path.is_file():
         feat_bundle = torch.load(feat_cache_path, map_location="cpu", weights_only=False)
     else:
+        all_cids = [cid for cid in tqdm(df_off["clip_id"].tolist(), desc="Kiểm tra .npz", leave=False) if (faces_dir / f"{cid}.npz").is_file()]
         feat_cache_path.parent.mkdir(parents=True, exist_ok=True)
         feat_bundle = extract_frozen_clip_multi_features(
             clip_model=clip_model, clip_ids=all_cids, faces_dir=faces_dir, device=device, use_amp=use_amp, num_workers=num_workers
