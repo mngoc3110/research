@@ -41,7 +41,23 @@ import torch.nn.functional as F
 from sklearn.metrics import accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, recall_score
 from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import v2 as T
-from tqdm.auto import tqdm
+from tqdm.auto import tqdm as _tqdm_auto
+
+
+def tqdm(*args: Any, **kwargs: Any):  # noqa: N802 - giữ tên để các lệnh gọi cũ không đổi
+    """Thanh tiến trình không gây spam khi chạy `!python` trên Kaggle/pipe (không phải TTY).
+
+    - Terminal TTY hoặc notebook in-process (widget): cập nhật mượt như bình thường.
+    - Output bị pipe (không có TTY): chỉ vẽ lại tối đa 1 lần / 30 giây thay vì mỗi iteration.
+    """
+    import os
+    import sys as _sys
+
+    in_notebook = "ipykernel" in _sys.modules
+    if not in_notebook and not _sys.stderr.isatty():
+        kwargs.setdefault("mininterval", float(os.environ.get("TQDM_PIPE_INTERVAL", "30")))
+    return _tqdm_auto(*args, **kwargs)
+
 
 try:
     from scripts.engageclip_model import EngageCLIP, EngageCLIPConfig
@@ -457,7 +473,7 @@ def train_one_run(
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
 
-            pbar.set_postfix(loss=f"{running_loss / n_steps:.4f}")
+            pbar.set_postfix(loss=f"{running_loss / n_steps:.4f}", refresh=False)
 
         val_metrics = evaluate(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Val Ep {epoch:02d}", eval_aug=eval_aug)
         ep_row = {
@@ -593,7 +609,7 @@ def summarize_runs(runs: list[dict[str, Any]], protocol: str, out_dir: Path) -> 
     return df_stats
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Tái hiện nguyên bản EngageCLIP trên 2 giao thức EngageNet.")
     parser.add_argument("--faces-root", type=Path, required=True, help="Thư mục output của prepare_faces_mtcnn.py")
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -630,7 +646,7 @@ def main() -> None:
     parser.add_argument("--no-dual-views", action="store_true")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--resume", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     faces_dir = args.faces_root / "faces_npz"
     splits_dir = args.faces_root / "splits"
