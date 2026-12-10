@@ -1,22 +1,23 @@
-"""Tái hiện chuẩn xác kiến trúc EngageCLIP (Jiang et al., EAAI 2026) — khớp Table 4 & 7 (~46–47M tham số khả huấn).
+"""Tái hiện EngageCLIP (Jiang et al., EAAI 2026) bám sát bài báo + mã nguồn gốc Vita-CLIP / X-CLIP.
 
-Bám sát mục 3.2–3.4, 4.3 bài báo gốc và hai mã nguồn nền tảng (Vita-CLIP + X-CLIP):
-  - Vision Encoder: CLIP ViT-B/32 (`open_clip` pretrained="openai", fallback OpenAI `clip`).
-      * Theo Mục 3.3.1 ("frozen self-attention layers") & Table 4/7 (47.2M params vs X-CLIP 132M):
-        khóa 12 block Transformer của ViT, mở `ln_post` + `proj` cùng các khối thích ứng video.
-  - Text Encoder: 12-layer CLIP Text Transformer (`context_length = 77`), đóng băng hoàn toàn.
-  - Temporal Modeling (T.M.):
-      * CTA (Cross-frame Temporal Attention, 12 heads, zero-init `out_proj`) qua message token sinh từ [CLS] (Eq. 5).
-      * IIA (Intra-frame Interaction Attention) trong tầng ViT, bỏ message token trước FFN (Eq. 6–7).
-      * Multiframe Integration Transformer (`MIT`: PosEmbed + Pre-LN Transformer + outer residual `+ ori_x`, Eq. 4).
-  - Video Prompt Learning Module (VPLM — Vita-CLIP):
-      * Time embedding + LFP (`T` local frame prompts cộng `cls_prev` và broadcast đủ `T` token sang mọi khung hình, Eq. 8).
-      * GVP (`M_v = 10` global video-level prompts chèn vào chuỗi token mỗi tầng, Eq. 9–10).
-  - Video-aware Text Prompt Learning Module (VTPLM — X-CLIP `VideoSpecificPrompt`):
-      * `M_t = 8` learnable text context vectors `[u_1..u_{M_t}, {label}]` (Eq. 11).
-      * Dedicated `prompts_visual_ln + prompts_visual_proj` chiếu patch tokens không gian-thời gian.
-      * Multi-layer Cross-Attention + FFN (`vtplm_layers = 2`), cộng residual unit-scale `c_hat = c + alpha * normalize(delta)` (Eq. 12–13).
-  - Loss: Cosine similarity cross-entropy với nhiệt độ `tau = 0.01` (Eq. 16).
+Đối chiếu từng khối với mã nguồn công khai (đã tải & đọc trực tiếp):
+  - Vita-CLIP  (TalalWasim/Vita-CLIP, training/VitaCLIP_vision_encoder*.py, VitaCLIP_text_encoder.py)
+  - X-CLIP     (microsoft/VideoX, X-CLIP/models/{cct,mit,prompt,xclip}.py)
+
+  - Vision Encoder: CLIP ViT-B/32. `vit_mode="full"` (mặc định, theo Fig. 1 + Mục 4.3: lr vision 1e-5,
+    "trained end-to-end") hoặc `vit_mode="frozen"` (theo Eq. 9 "frozen self-attention" + Table 4/7 ~47M).
+  - Text Encoder: 12-layer CLIP Text Transformer (context_length=77) đóng băng (Fig. 1) — `TextPromptLearner`
+    giống Vita-CLIP: ctx dùng chung cho mọi lớp, init N(0, 0.02), `[SOS][ctx][label][.][EOS]`.
+  - Temporal Modeling:
+      * `cls_proj` (Linear D->D, mỗi tầng) tạo message token (Eq. 5) — dùng chung cho Local Prompt như Vita-CLIP.
+      * CTA = `m + MHA(LN(m))` (X-CLIP `message_ln` + `message_attn`), IIA = attention CLIP gốc trên [x, m],
+        bỏ message trước FFN (Eq. 6–7).
+      * MIT (X-CLIP `mit.py`): PosEmbed + Pre-LN Transformer (QuickGELU) + skip `+ ori_x` + mean (Eq. 4).
+  - VPLM: time embedding N(0, 0.02), LFP `l_t + cls_proj(cls_t)` broadcast đủ T token mỗi frame (Eq. 8,
+    Vita-CLIP `repeat_interleave`), GVP M_v=10 (Eq. 9–10), init uniform xavier như Vita-CLIP.
+  - VTPLM (X-CLIP `VideoSpecificPrompt`): `c_hat = c + alpha * Decoder(c, z_bar)` với alpha(512) init 0.1 và
+    KHÔNG chuẩn hóa unit (Eq. 12–13); c là embedding text chưa chuẩn hóa (norm ~11).
+  - Loss: cosine / tau, tau = 0.01 (Eq. 16).
 """
 from __future__ import annotations
 
@@ -91,7 +92,8 @@ class EngageCLIPConfig:
     num_global_prompts: int = 10   # M_v = 10 (Fig. 2, EngageCLIP Sec 4.6)
     num_text_prompts: int = 8      # M_t = 8  (Fig. 3, EngageCLIP Sec 4.6)
     temperature: float = 0.01      # tau = 0.01 (Sec 4.3)
-    freeze_vit_backbone: bool = True  # Khóa 12 ViT blocks (Sec 3.3.1 & Table 7 ~47M params)
+    vit_mode: str = "full"         # "full": ViT trainable lr 1e-5 (Fig.1, Sec 4.3) | "frozen": đóng băng toàn bộ ViT (Eq.9, Table 4/7)
+    local_cond: str = "proj"       # "proj": l_t + cls_proj(cls_t) (Vita-CLIP) | "raw": l_t + cls_t (Eq. 8 nguyên văn)
     use_temporal: bool = True      # T.M.
     use_vplm: bool = True          # VPLM (GVP + LFP)
     use_local_prompts: bool = True
@@ -100,64 +102,56 @@ class EngageCLIPConfig:
     alpha_init: float = 0.1        # Eq. 13
     cta_heads: int = 12            # 768 // 64 = 12 heads chuẩn ViT-B
     temporal_heads: int = 8        # 512 // 64 = 8 heads chuẩn MIT
-    temporal_layers: int = 1
+    temporal_layers: int = 1       # X-CLIP mit_layers=1 (hàm load) / bài báo không nêu
     vtplm_heads: int = 8
-    vtplm_layers: int = 2          # X-CLIP VideoSpecificPrompt mặc định 2 lớp
-    dropout: float = 0.1
+    vtplm_layers: int = 2          # X-CLIP prompts_layers=2
     class_names: tuple[str, ...] = ENGAGENET_CLASS_NAMES
 
 
+class QuickGELU(nn.Module):
+    """QuickGELU của CLIP (dùng trong MIT & VTPLM như X-CLIP)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.sigmoid(1.702 * x)
+
+
 class CrossFrameMessageBlock(nn.Module):
-    """Cross-frame Temporal Attention (CTA) qua message token (Eq. 5) với zero-init đầu ra."""
+    """CTA (Eq. 5): `m_hat = m + MHSA(LN(m))` trên message token (X-CLIP `message_ln` + `message_attn`).
 
-    def __init__(self, width: int, num_heads: int = 12, dropout: float = 0.1) -> None:
+    Đầu vào `msg` (B, T, D) là message token đã chiếu tuyến tính từ [CLS] (`cls_proj`), khởi tạo mặc định
+    của `nn.MultiheadAttention` giống X-CLIP (không zero-init).
+    """
+
+    def __init__(self, width: int, num_heads: int = 12) -> None:
         super().__init__()
-        self.msg_proj = nn.Linear(width, width)
         self.ln = nn.LayerNorm(width)
-        self.cta = nn.MultiheadAttention(width, num_heads, dropout=dropout, batch_first=True)
-        self._init_weights()
+        self.cta = nn.MultiheadAttention(width, num_heads, batch_first=True)
 
-    def _init_weights(self) -> None:
-        nn.init.trunc_normal_(self.msg_proj.weight, std=0.02)
-        nn.init.zeros_(self.msg_proj.bias)
-        nn.init.trunc_normal_(self.cta.in_proj_weight, std=0.02)
-        if self.cta.in_proj_bias is not None:
-            nn.init.zeros_(self.cta.in_proj_bias)
-        nn.init.zeros_(self.cta.out_proj.weight)
-        nn.init.zeros_(self.cta.out_proj.bias)
-
-    def forward(self, cls_tokens: torch.Tensor) -> torch.Tensor:
-        # cls_tokens: (B, T, D)
-        m = self.msg_proj(cls_tokens)
-        m_norm = self.ln(m)
-        attn_out, _ = self.cta(m_norm, m_norm, m_norm, need_weights=False)
-        return m + attn_out
+    def forward(self, msg: torch.Tensor) -> torch.Tensor:
+        m = self.ln(msg)
+        return msg + self.cta(m, m, m, need_weights=False)[0]
 
 
 class _MITBlock(nn.Module):
-    """Một tầng Transformer Pre-LN trong Multiframe Integration Transformer (X-CLIP MIT)."""
+    """Một tầng Transformer Pre-LN trong Multiframe Integration Transformer (X-CLIP `mit.py`)."""
 
-    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.1) -> None:
+    def __init__(self, dim: int, num_heads: int = 8) -> None:
         super().__init__()
         self.ln_1 = nn.LayerNorm(dim)
-        self.attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
         self.ln_2 = nn.LayerNorm(dim)
         self.fc1 = nn.Linear(dim, dim * 4)
-        self.act = nn.GELU()
-        self.drop1 = nn.Dropout(dropout)
+        self.act = QuickGELU()
         self.fc2 = nn.Linear(dim * 4, dim)
-        self.drop2 = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         n1 = self.ln_1(x)
         x = x + self.attn(n1, n1, n1, need_weights=False)[0]
-        h = self.drop1(self.act(self.fc1(self.ln_2(x))))
-        x = x + self.drop2(self.fc2(h))
-        return x
+        return x + self.fc2(self.act(self.fc1(self.ln_2(x))))
 
 
 class MultiframeIntegrationTransformer(nn.Module):
-    """Tổng hợp đặc trưng chuỗi frame bằng MIT (PosEmbed + Transformer + outer skip `+ ori_x`)."""
+    """MIT (Eq. 4): `mean(Transformer(h + e_temp) + h)` — khớp X-CLIP `mit.py` (init trunc_normal 0.02)."""
 
     def __init__(
         self,
@@ -165,26 +159,16 @@ class MultiframeIntegrationTransformer(nn.Module):
         num_frames: int = 20,
         num_heads: int = 8,
         num_layers: int = 1,
-        dropout: float = 0.1,
     ) -> None:
         super().__init__()
         self.pos_embed = nn.Parameter(torch.empty(1, num_frames, embed_dim))
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
-        self.blocks = nn.ModuleList([_MITBlock(embed_dim, num_heads, dropout) for _ in range(num_layers)])
-        self._init_weights()
-
-    def _init_weights(self) -> None:
-        for blk in self.blocks:
-            nn.init.trunc_normal_(blk.attn.in_proj_weight, std=0.02)
-            if blk.attn.in_proj_bias is not None:
-                nn.init.zeros_(blk.attn.in_proj_bias)
-            nn.init.trunc_normal_(blk.attn.out_proj.weight, std=0.02)
-            nn.init.zeros_(blk.attn.out_proj.bias)
-            nn.init.trunc_normal_(blk.fc1.weight, std=0.02)
-            nn.init.zeros_(blk.fc1.bias)
-            # Zero-init lớp ra cuối để Epoch 1 bảo toàn trung bình đặc trưng CLIP gốc
-            nn.init.zeros_(blk.fc2.weight)
-            nn.init.zeros_(blk.fc2.bias)
+        self.blocks = nn.ModuleList([_MITBlock(embed_dim, num_heads) for _ in range(num_layers)])
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, T, D')
@@ -198,63 +182,55 @@ class MultiframeIntegrationTransformer(nn.Module):
 
 
 class _VTPLMBlock(nn.Module):
-    """Một khối Cross-Attention + FFN trong Video-aware Text Prompt Learning Module."""
+    """X-CLIP `PromptGeneratorLayer`: LN -> cross-attn(text->visual) -> LN -> FFN (QuickGELU), residual."""
 
-    def __init__(self, dim: int, num_heads: int = 8, dropout: float = 0.1) -> None:
+    def __init__(self, dim: int, num_heads: int = 8) -> None:
         super().__init__()
         self.ln_q = nn.LayerNorm(dim)
-        self.cross_attn = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.cross_attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
         self.ln_ffn = nn.LayerNorm(dim)
         self.ffn = nn.Sequential(
             nn.Linear(dim, dim * 4),
-            nn.GELU(),
-            nn.Dropout(dropout),
+            QuickGELU(),
             nn.Linear(dim * 4, dim),
-            nn.Dropout(dropout),
         )
 
     def forward(self, q_text: torch.Tensor, kv_visual: torch.Tensor) -> torch.Tensor:
         q = self.ln_q(q_text)
         x = q_text + self.cross_attn(q, kv_visual, kv_visual, need_weights=False)[0]
-        x = x + self.ffn(self.ln_ffn(x))
-        return x
+        return x + self.ffn(self.ln_ffn(x))
 
 
 class VideoAwareTextPrompter(nn.Module):
-    """Video-aware Text Prompt Learning Module (VTPLM, Eq. 12–13 & X-CLIP VideoSpecificPrompt)."""
+    """VTPLM (Eq. 12–13) = X-CLIP `VideoSpecificPrompt`: `c_hat = c + alpha * Decoder(c, z_bar)`.
+
+    `alpha` là vector (D') khởi tạo 0.1 như X-CLIP; KHÔNG chuẩn hóa unit nên độ lệch tương đối ~15% so với |c|.
+    """
 
     def __init__(
         self,
         dim: int,
         num_heads: int = 8,
         num_layers: int = 2,
-        dropout: float = 0.1,
         alpha_init: float = 0.1,
     ) -> None:
         super().__init__()
         self.norm_kv = nn.LayerNorm(dim)
-        self.blocks = nn.ModuleList([_VTPLMBlock(dim, num_heads=num_heads, dropout=dropout) for _ in range(num_layers)])
+        self.blocks = nn.ModuleList([_VTPLMBlock(dim, num_heads=num_heads) for _ in range(num_layers)])
         self.alpha = nn.Parameter(torch.full((dim,), float(alpha_init)))
-        self._init_weights()
-
-    def _init_weights(self) -> None:
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.trunc_normal_(m.weight, std=0.02)
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
-            elif isinstance(m, nn.LayerNorm):
-                nn.init.zeros_(m.bias)
-                nn.init.ones_(m.weight)
 
     def forward(self, text_emb: torch.Tensor, visual_tokens: torch.Tensor) -> torch.Tensor:
-        # text_emb: (B, K, D'), visual_tokens: (B, N, D')
+        # text_emb: (B, K, D') chưa chuẩn hóa, visual_tokens: (B, N, D')
         kv = self.norm_kv(visual_tokens)
-        delta = text_emb
+        x = text_emb
         for blk in self.blocks:
-            delta = blk(delta, kv)
-        delta_unit = F.normalize(delta.float(), dim=-1).to(text_emb.dtype)
-        return text_emb + self.alpha * delta_unit
+            x = blk(x, kv)
+        return text_emb + self.alpha * x
 
 
 class FrozenTextPromptEncoder(nn.Module):
@@ -338,37 +314,45 @@ class EngageCLIP(nn.Module):
         self.embed_dim = int(self.visual.proj.shape[1]) if self.visual.proj is not None else self.vision_width
         self.num_layers = len(self.visual.transformer.resblocks)
 
-        # Khóa 12 block Transformer ViT (Sec 3.3.1 & Table 7 ~47.2M params); giữ ln_post & proj khả huấn
-        if cfg.freeze_vit_backbone:
-            for name, p in self.visual.named_parameters():
-                if not name.startswith(("ln_post", "proj")):
-                    p.requires_grad = False
+        # ViT: "full" -> huấn luyện end-to-end (Fig. 1 không đánh dấu băng giá, Sec 4.3 lr vision 1e-5);
+        #       "frozen" -> khóa toàn bộ ViT như Vita-CLIP (Eq. 9 "frozen self-attention", Table 4/7 ~47M)
+        if cfg.vit_mode not in ("full", "frozen"):
+            raise ValueError(f"vit_mode phải là 'full' hoặc 'frozen', nhận {cfg.vit_mode!r}")
+        if cfg.vit_mode == "frozen":
+            for p in self.visual.parameters():
+                p.requires_grad = False
 
         cta_heads = cfg.cta_heads if self.vision_width % cfg.cta_heads == 0 else cfg.temporal_heads
         patch_k = tuple(self.visual.conv1.kernel_size)
         patch_area = int(patch_k[0] * patch_k[1])
         vpt_bound = math.sqrt(6.0 / float(3 * patch_area + self.vision_width))
 
+        # cls_proj (Linear D->D mỗi tầng): tạo message token (Eq. 5) và điều kiện hóa Local Prompt (Vita-CLIP)
+        need_cls_proj = cfg.use_temporal or (cfg.use_vplm and cfg.use_local_prompts and cfg.local_cond == "proj")
+        if need_cls_proj:
+            self.cls_proj = nn.ModuleList([nn.Linear(self.vision_width, self.vision_width) for _ in range(self.num_layers)])
+        else:
+            self.cls_proj = None
+
         # 1. Cross-frame Temporal Attention (CTA, Eq. 5) + Multiframe Integration Transformer (Eq. 4)
         if cfg.use_temporal:
             self.cta_blocks = nn.ModuleList(
-                [CrossFrameMessageBlock(self.vision_width, num_heads=cta_heads, dropout=cfg.dropout)
-                 for _ in range(self.num_layers)]
+                [CrossFrameMessageBlock(self.vision_width, num_heads=cta_heads) for _ in range(self.num_layers)]
             )
             self.temporal_head = MultiframeIntegrationTransformer(
                 embed_dim=self.embed_dim,
                 num_frames=cfg.num_frames,
                 num_heads=cfg.temporal_heads,
                 num_layers=cfg.temporal_layers,
-                dropout=cfg.dropout,
             )
         else:
             self.cta_blocks = None
             self.temporal_head = None
 
-        # Time embedding chuẩn Vita-CLIP thêm trước các block ViT khi bật temporal hoặc VPLM
+        # Time embedding chuẩn Vita-CLIP (N(0, 0.02)) thêm trước các block ViT khi bật temporal hoặc VPLM
         if cfg.use_temporal or cfg.use_vplm:
-            self.time_embed = nn.Parameter(torch.zeros(1, cfg.num_frames, 1, self.vision_width))
+            self.time_embed = nn.Parameter(torch.empty(1, cfg.num_frames, 1, self.vision_width))
+            nn.init.normal_(self.time_embed, std=0.02)
         else:
             self.time_embed = None
 
@@ -404,7 +388,6 @@ class EngageCLIP(nn.Module):
                 dim=self.embed_dim,
                 num_heads=cfg.vtplm_heads,
                 num_layers=cfg.vtplm_layers,
-                dropout=cfg.dropout,
                 alpha_init=cfg.alpha_init,
             )
         else:
@@ -457,14 +440,17 @@ class EngageCLIP(nn.Module):
             extras: list[torch.Tensor] = []
 
             # CTA message token (Eq. 5)
+            # Message token = cls_proj([CLS]) rồi CTA (Eq. 5); dùng chung cls_proj cho Local Prompt (Vita-CLIP)
+            msg = self.cls_proj[l_idx](cls_prev) if self.cls_proj is not None else None  # (B, T, D)
             if self.cta_blocks is not None:
-                msg_hat = self.cta_blocks[l_idx](cls_prev)  # (B, T, D)
+                msg_hat = self.cta_blocks[l_idx](msg)  # (B, T, D)
                 extras.append(msg_hat.reshape(B * T, 1, self.vision_width))
 
             # Local Frame-Level Prompts (Eq. 8 & Vita-CLIP): broadcast đủ T tokens sang mọi frame
             if self.local_prompts is not None:
                 l_base = _interpolate_temporal_param(self.local_prompts[l_idx], T, dim=0)  # (T, D)
-                l_all = l_base.unsqueeze(0) + cls_prev  # (B, T, D)
+                cond = msg if (self.cfg.local_cond == "proj" and msg is not None) else cls_prev
+                l_all = l_base.unsqueeze(0) + cond  # (B, T, D)
                 l_tok = l_all.unsqueeze(1).expand(B, T, T, self.vision_width).reshape(B * T, T, self.vision_width)
                 extras.append(l_tok)
 
@@ -544,7 +530,7 @@ class EngageCLIP(nn.Module):
                 continue
             if name.startswith("visual."):
                 tier = "vision"
-            elif name.startswith(("cta_blocks.", "temporal_head.")):
+            elif name.startswith(("cta_blocks.", "temporal_head.", "cls_proj.")):
                 tier = "temporal"
             else:
                 tier = "prompts"

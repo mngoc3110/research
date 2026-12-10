@@ -12,8 +12,8 @@ Thư mục này chỉ tái hiện **nguyên bản mô hình EngageCLIP** (chưa 
 ## Cấu trúc thư mục
 
 - `scripts/prepare_faces_mtcnn.py`: Lấy mẫu `T=20` khung/clip (2 view lệch pha cho train như Mục 4.2), cắt mặt MTCNN `224×224`, lưu `.npz` (hỗ trợ resume) và sinh cả 2 file chia tập.
-- `scripts/engageclip_model.py`: Kiến trúc EngageCLIP đầy đủ (`CLIP ViT-B/32` + frozen 12-layer CLIP text encoder + `CTA`/`IIA` + `LFP`/`GVP` $M_v=10$ + `VTPLM` $M_t=8$, $\alpha_0=0.1$, $\tau=0.01$).
-- `scripts/train_engageclip.py`: Huấn luyện `SGD` với 3 mức LR phân tầng (`1e-5 / 1e-2 / 1e-3`), `MultiStepLR([30, 40], 0.1)`, `AMP fp16`, gradient accumulation (`batch_size=8 × grad_accum=4 = 32`), tự resume checkpoint từng epoch.
+- `scripts/engageclip_model.py`: Kiến trúc EngageCLIP bám sát paper **và mã nguồn gốc Vita-CLIP / X-CLIP** (đã đối chiếu trực tiếp): `CLIP ViT-B/32` + frozen 12-layer CLIP text encoder (ctx dùng chung, giống `TextPromptLearner`) + `cls_proj`→`CTA` (message token) / `IIA` + `MIT` (X-CLIP `mit.py`) + `LFP` (`l_t + cls_proj(cls_t)`) / `GVP` $M_v=10$ + `VTPLM` $M_t=8$ (X-CLIP `VideoSpecificPrompt`: $\hat{c}=c+\alpha\cdot\mathrm{Decoder}(c,\bar z)$, **không** chuẩn hóa unit, $\alpha_0=0.1$), $\tau=0.01$. `--vit-mode full` (mặc định: ViT khả huấn lr 1e-5 theo Fig. 1 + Mục 4.3, ~133M tham số) hoặc `--vit-mode frozen` (khớp Table 4/7, ~45.6M).
+- `scripts/train_engageclip.py`: Huấn luyện **đúng Mục 4.3**: `SGD` (momentum 0.9 — paper không nêu) với 3 mức LR `1e-5 / 1e-2 / 1e-3`, `MultiStepLR([30, 40], 0.1)`, 50 epoch, `batch_size=8 × grad_accum=4 = 32`, `AMP fp16`, không clip gradient. Ghi cả kết quả **epoch cuối** (`val_final`/`test_final`, tương ứng "model at convergence" của paper) lẫn checkpoint **best-val**. Có thể quay lại công thức cũ bằng `--optimizer adamw --lr-vision 5e-5 --lr-temporal 2e-4 --lr-prompts 5e-4 --weight-decay 1e-2 --warmup-epochs 3 --max-grad-norm 5`. Checkpoint resume của kiến trúc cũ sẽ tự bị bỏ qua (`ARCH_VERSION`).
 
 ---
 

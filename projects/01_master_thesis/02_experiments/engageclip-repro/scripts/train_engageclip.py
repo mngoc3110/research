@@ -48,6 +48,8 @@ try:
 except ImportError:
     from engageclip_model import EngageCLIP, EngageCLIPConfig
 
+ARCH_VERSION = "paper_v2_xclip_vita"  # đổi khi kiến trúc/optimizer đổi để không resume nhầm checkpoint cũ
+
 CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 
@@ -288,6 +290,18 @@ def _set_warmup_cosine_lr(
         pg["lr"] = base_lr * factor
 
 
+def _set_multistep_lr(
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    milestones: tuple[int, ...],
+    gamma: float,
+) -> None:
+    """MultiStepLR theo epoch (1-indexed): lr = base_lr * gamma^(số milestone <= epoch-1)."""
+    passed = sum(1 for m in milestones if (epoch - 1) >= m)
+    for pg in optimizer.param_groups:
+        pg["lr"] = float(pg.get("base_lr", pg["lr"])) * (gamma ** passed)
+
+
 def train_one_run(
     run_name: str,
     df_train: pd.DataFrame,
@@ -300,17 +314,22 @@ def train_one_run(
     epochs: int = 50,
     batch_size: int = 8,
     grad_accum: int = 4,
-    lr_vision: float = 5e-5,
-    lr_temporal: float = 2e-4,
-    lr_prompts: float = 5e-4,
-    weight_decay: float = 1e-2,
-    warmup_epochs: int = 3,
+    lr_vision: float = 1e-5,
+    lr_temporal: float = 1e-2,
+    lr_prompts: float = 1e-3,
+    weight_decay: float = 0.0,
+    warmup_epochs: int = 0,
     use_amp: bool = True,
     use_class_weight: bool = False,
     dual_train_views: bool = True,
     num_workers: int = 2,
     resume: bool = True,
     keep_best_ckpt: bool = False,
+    optimizer_name: str = "sgd",
+    momentum: float = 0.9,
+    milestones: tuple[int, ...] = (30, 40),
+    lr_gamma: float = 0.1,
+    max_grad_norm: float = 0.0,
 ) -> dict[str, Any]:
     set_seed(seed)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -355,7 +374,13 @@ def train_one_run(
     param_groups = model.get_optimizer_param_groups(
         lr_vision=lr_vision, lr_temporal=lr_temporal, lr_prompts=lr_prompts, weight_decay=weight_decay
     )
-    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), eps=1e-8)
+    use_sgd = optimizer_name.lower() == "sgd"
+    if use_sgd:
+        # Bài báo (Sec 4.3): SGD, lr 1e-5 / 1e-2 / 1e-3 (vision / temporal / prompts), MultiStepLR [30, 40] gamma 0.1.
+        # momentum & weight decay không được nêu -> mặc định momentum 0.9, weight_decay 0.
+        optimizer = torch.optim.SGD(param_groups, momentum=momentum)
+    else:
+        optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), eps=1e-8)
     updates_per_epoch = max(math.ceil(len(dl_train) / max(grad_accum, 1)), 1)
     total_opt_steps = max(epochs * updates_per_epoch, 1)
     warmup_steps = min(max(warmup_epochs, 0) * updates_per_epoch, total_opt_steps // 2)
@@ -370,8 +395,11 @@ def train_one_run(
     history: list[dict[str, Any]] = []
 
     prep_bar.set_postfix_str("3/3 Kiểm tra checkpoint resume")
-    if resume and last_ckpt.is_file():
-        ckpt = torch.load(last_ckpt, map_location=device)
+    ckpt = torch.load(last_ckpt, map_location=device) if (resume and last_ckpt.is_file()) else None
+    if ckpt is not None and ckpt.get("arch_version") != ARCH_VERSION:
+        print(f"[Resume] Bỏ qua checkpoint cũ ở {last_ckpt} (kiến trúc/optimizer khác '{ARCH_VERSION}'); huấn luyện lại từ đầu.")
+        ckpt = None
+    if ckpt is not None:
         model.load_state_dict(ckpt["model"], strict=False)
         start_epoch = int(ckpt["epoch"]) + 1
         best_val_acc = float(ckpt.get("best_val_acc", -1.0))
@@ -384,8 +412,9 @@ def train_one_run(
             if ckpt.get("optimizer") is not None:
                 optimizer.load_state_dict(ckpt["optimizer"])
         except Exception as exc:
-            print(f"[Resume] Khởi tạo lại AdamW optimizer từ checkpoint cũ ({exc})")
-        _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
+            print(f"[Resume] Khởi tạo lại optimizer từ checkpoint cũ ({exc})")
+        if not use_sgd:
+            _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
         prep_bar.update(1)
         prep_bar.close()
         print(f"[Resume] {run_name}: tiếp tục từ epoch {start_epoch}/{epochs} (best val acc={best_val_acc:.2f}% @ ep {best_epoch})")
@@ -396,6 +425,8 @@ def train_one_run(
     t0 = time.time()
     for epoch in range(start_epoch, epochs + 1):
         model.train()
+        if use_sgd:
+            _set_multistep_lr(optimizer, epoch, milestones, lr_gamma)
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
         n_steps = 0
@@ -416,9 +447,11 @@ def train_one_run(
 
             if step % grad_accum == 0 or step == len(dl_train):
                 global_opt_step += 1
-                _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
+                if not use_sgd:
+                    _set_warmup_cosine_lr(optimizer, global_opt_step, total_opt_steps, warmup_steps)
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                if max_grad_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -444,6 +477,7 @@ def train_one_run(
         if epoch < epochs:
             torch.save(
                 {
+                    "arch_version": ARCH_VERSION,
                     "epoch": epoch,
                     "model": _trainable_state_dict(model),
                     "optimizer": optimizer.state_dict(),
@@ -460,6 +494,14 @@ def train_one_run(
             f"val_acc={val_metrics['acc_pct']:.2f}% | val_uar={val_metrics['uar']:.4f} | "
             f"val_f1={val_metrics['macro_f1']:.4f} | best={best_val_acc:.2f}%@ep{best_epoch}"
         )
+
+    # Bài báo (Sec 4.2): "we selected the model result at convergence" -> đo thêm kết quả epoch CUỐI (final)
+    # trước khi nạp checkpoint best-val; cả hai đều được lưu để đối chiếu.
+    val_final_metrics: dict[str, Any] | None = None
+    test_final_metrics: dict[str, Any] | None = None
+    if start_epoch <= epochs:
+        val_final_metrics = evaluate(model, dl_val, device, use_amp=use_amp, desc=f"{run_name} | Final Val", eval_aug=eval_aug)
+        test_final_metrics = evaluate(model, dl_test, device, use_amp=use_amp, desc=f"{run_name} | Final Test", eval_aug=eval_aug)
 
     # Đánh giá trên tập Test bằng checkpoint tốt nhất
     if best_ckpt.is_file():
@@ -485,6 +527,8 @@ def train_one_run(
         "n_test_clips": len(ds_test),
         "val": val_best_metrics,
         "test": test_metrics,
+        "val_final": val_final_metrics,
+        "test_final": test_final_metrics,
         "history": history,
     }
     (run_dir / "metrics.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -494,8 +538,10 @@ def train_one_run(
 def summarize_runs(runs: list[dict[str, Any]], protocol: str, out_dir: Path) -> pd.DataFrame:
     rows = []
     for r in runs:
-        for split_key in ("val", "test"):
-            m = r[split_key]
+        for split_key in ("val", "test", "val_final", "test_final"):
+            m = r.get(split_key)
+            if m is None:
+                continue
             rows.append(
                 {
                     "protocol": protocol,
@@ -558,9 +604,19 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4, help="batch_size * grad_accum = 32 đúng bài gốc")
-    parser.add_argument("--lr-vision", type=float, default=5e-5)
-    parser.add_argument("--lr-temporal", type=float, default=2e-4)
-    parser.add_argument("--lr-prompts", type=float, default=5e-4)
+    parser.add_argument("--optimizer", choices=["sgd", "adamw"], default="sgd", help="Bài báo Sec 4.3: SGD")
+    parser.add_argument("--lr-vision", type=float, default=1e-5)
+    parser.add_argument("--lr-temporal", type=float, default=1e-2)
+    parser.add_argument("--lr-prompts", type=float, default=1e-3)
+    parser.add_argument("--momentum", type=float, default=0.9, help="Bài báo không nêu; mặc định 0.9")
+    parser.add_argument("--weight-decay", type=float, default=0.0, help="Bài báo không nêu; mặc định 0")
+    parser.add_argument("--milestones", type=int, nargs="+", default=[30, 40], help="MultiStepLR (Sec 4.3), gamma=0.1")
+    parser.add_argument("--warmup-epochs", type=int, default=0, help="Chỉ dùng cho --optimizer adamw (cosine)")
+    parser.add_argument("--max-grad-norm", type=float, default=0.0, help="0 = tắt (bài báo không nêu clip)")
+    parser.add_argument("--vit-mode", choices=["full", "frozen"], default="full",
+                        help="full: ViT khả huấn lr 1e-5 (Fig.1 + Sec 4.3); frozen: đóng băng ViT (Eq.9 + Table 4/7 ~47M)")
+    parser.add_argument("--local-cond", choices=["proj", "raw"], default="proj",
+                        help="proj: l_t + cls_proj(cls) (Vita-CLIP); raw: l_t + cls (Eq. 8 nguyên văn)")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--use-class-weight", action="store_true")
     parser.add_argument("--no-dual-views", action="store_true")
@@ -579,6 +635,8 @@ def main() -> None:
         num_global_prompts=args.num_global_prompts,
         num_text_prompts=args.num_text_prompts,
         temperature=args.temperature,
+        vit_mode=args.vit_mode,
+        local_cond=args.local_cond,
     )
 
     completed_runs: list[dict[str, Any]] = []
@@ -604,6 +662,12 @@ def main() -> None:
                 lr_vision=args.lr_vision,
                 lr_temporal=args.lr_temporal,
                 lr_prompts=args.lr_prompts,
+                optimizer_name=args.optimizer,
+                momentum=args.momentum,
+                weight_decay=args.weight_decay,
+                milestones=tuple(args.milestones),
+                warmup_epochs=args.warmup_epochs,
+                max_grad_norm=args.max_grad_norm,
                 use_amp=args.amp,
                 use_class_weight=args.use_class_weight,
                 dual_train_views=not args.no_dual_views,
@@ -633,6 +697,12 @@ def main() -> None:
                 lr_vision=args.lr_vision,
                 lr_temporal=args.lr_temporal,
                 lr_prompts=args.lr_prompts,
+                optimizer_name=args.optimizer,
+                momentum=args.momentum,
+                weight_decay=args.weight_decay,
+                milestones=tuple(args.milestones),
+                warmup_epochs=args.warmup_epochs,
+                max_grad_norm=args.max_grad_norm,
                 use_amp=args.amp,
                 use_class_weight=args.use_class_weight,
                 dual_train_views=not args.no_dual_views,
