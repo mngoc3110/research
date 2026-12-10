@@ -330,6 +330,7 @@ def train_one_run(
     milestones: tuple[int, ...] = (30, 40),
     lr_gamma: float = 0.1,
     max_grad_norm: float = 0.0,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     set_seed(seed)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -495,6 +496,10 @@ def train_one_run(
             f"val_f1={val_metrics['macro_f1']:.4f} | best={best_val_acc:.2f}%@ep{best_epoch}"
         )
 
+        if deadline is not None and time.time() > deadline and epoch < epochs:
+            print(f"[{run_name}] Hết ngân sách thời gian phiên -> tạm dừng sau epoch {epoch}/{epochs}; chạy lại đúng lệnh này (--resume) để tiếp tục.")
+            return {"status": "paused", "run_name": run_name, "epoch": epoch, "best_val_acc": best_val_acc}
+
     # Bài báo (Sec 4.2): "we selected the model result at convergence" -> đo thêm kết quả epoch CUỐI (final)
     # trước khi nạp checkpoint best-val; cả hai đều được lưu để đối chiếu.
     val_final_metrics: dict[str, Any] | None = None
@@ -613,6 +618,9 @@ def main() -> None:
     parser.add_argument("--milestones", type=int, nargs="+", default=[30, 40], help="MultiStepLR (Sec 4.3), gamma=0.1")
     parser.add_argument("--warmup-epochs", type=int, default=0, help="Chỉ dùng cho --optimizer adamw (cosine)")
     parser.add_argument("--max-grad-norm", type=float, default=0.0, help="0 = tắt (bài báo không nêu clip)")
+    parser.add_argument("--time-budget-hours", type=float, default=0.0,
+                        help=">0: sau epoch vượt ngân sách thì lưu checkpoint & dừng (Kaggle 12h -> dùng ~11.0)")
+    parser.add_argument("--no-skip-done", action="store_true", help="Chạy lại cả run đã có metrics.json")
     parser.add_argument("--vit-mode", choices=["full", "frozen"], default="full",
                         help="full: ViT khả huấn lr 1e-5 (Fig.1 + Sec 4.3); frozen: đóng băng ViT (Eq.9 + Table 4/7 ~47M)")
     parser.add_argument("--local-cond", choices=["proj", "raw"], default="proj",
@@ -640,6 +648,16 @@ def main() -> None:
     )
 
     completed_runs: list[dict[str, Any]] = []
+    deadline = time.time() + args.time_budget_hours * 3600.0 if args.time_budget_hours > 0 else None
+    paused = False
+
+    def _run_or_skip(run_dir: Path, **kw: Any) -> dict[str, Any]:
+        mpath = run_dir / "metrics.json"
+        if mpath.is_file() and not args.no_skip_done:
+            print(f"[Skip] {kw['run_name']} đã hoàn tất ({mpath}).")
+            return json.loads(mpath.read_text(encoding="utf-8"))
+        return train_one_run(run_dir=run_dir, deadline=deadline, **kw)
+
     if args.protocol == "official":
         df = pd.read_csv(splits_dir / "official_94_11_28.csv")
         df_tr = df[df["official_split"] == "Train"].reset_index(drop=True)
@@ -647,7 +665,7 @@ def main() -> None:
         df_te = df[df["official_split"] == "Test"].reset_index(drop=True)
 
         for s in tqdm(args.seeds, desc="Protocol 1 (Official 94/11/28)"):
-            res = train_one_run(
+            res = _run_or_skip(
                 run_name=f"official_seed{s}",
                 df_train=df_tr,
                 df_val=df_va,
@@ -674,6 +692,9 @@ def main() -> None:
                 num_workers=args.num_workers,
                 resume=args.resume,
             )
+            if res.get("status") == "paused":
+                paused = True
+                break
             completed_runs.append(res)
     else:
         df = pd.read_csv(splits_dir / "cv5_3_1_1.csv")
@@ -682,7 +703,7 @@ def main() -> None:
             df_tr = df[df[col] == "Train"].reset_index(drop=True)
             df_va = df[df[col] == "Validation"].reset_index(drop=True)
             df_te = df[df[col] == "Test"].reset_index(drop=True)
-            res = train_one_run(
+            res = _run_or_skip(
                 run_name=f"cv5_fold{f}",
                 df_train=df_tr,
                 df_val=df_va,
@@ -709,11 +730,19 @@ def main() -> None:
                 num_workers=args.num_workers,
                 resume=args.resume,
             )
+            if res.get("status") == "paused":
+                paused = True
+                break
             completed_runs.append(res)
 
+    if not completed_runs:
+        print("\n[Tạm dừng] Chưa có run nào hoàn tất; chạy lại cùng lệnh ở phiên sau để tiếp tục.")
+        return
     df_stats = summarize_runs(completed_runs, protocol=args.protocol, out_dir=args.out_dir)
     print("\n================ TỔNG HỢP KẾT QUẢ ENGAGECLIP ================")
     print(df_stats.to_string(index=False))
+    if paused:
+        print(f"\n[Tạm dừng] Mới hoàn tất {len(completed_runs)} run; chạy lại cùng lệnh ở phiên sau để làm tiếp phần còn lại.")
 
 
 if __name__ == "__main__":
